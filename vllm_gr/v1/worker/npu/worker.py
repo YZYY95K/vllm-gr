@@ -5,20 +5,20 @@
 from contextlib import contextmanager
 
 from vllm import envs
-from vllm.logger import init_logger
 from vllm_ascend.worker.worker import NPUWorker
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.logger import init_logger
 from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
 
 logger = init_logger(__name__)
-# Invalidate startup plans that measured graph memory for the smaller Prefill grid.
-_KV_BUDGET_VERSION = 7
+_STARTUP_FAILURE_MESSAGE = (
+    "Ascend GR Beam startup failed. You must recreate the worker before retrying."
+)
 
 
 class AscendGRWorker(NPUWorker):
@@ -37,19 +37,12 @@ class AscendGRWorker(NPUWorker):
         # carry this engine's Beam intent in the native backend field before
         # any runner is built (vllm-ascend resets the field at config creation).
         install_gr_platform_on_worker(self.vllm_config)
+        self._gr_budget_result: int | None = None
+        self._gr_startup_failed = False
+        self._gr_budget_snapshot: dict[str, object] | None = None
 
     def _make_model_runner(self):
         gr = GRConfig.from_vllm_config(self.vllm_config)
-        if (
-            gr.beam_max_width is not None
-            and envs.VLLM_ENABLE_STARTUP_PLAN
-            and self.cache_config.kv_cache_memory_bytes is None
-        ):
-            # vLLM fingerprints additional_config but omits the active sequence limit.
-            self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = (
-                _KV_BUDGET_VERSION,
-                beam_execution_batch_limit(self.vllm_config.scheduler_config),
-            )
         runner = super()._make_model_runner()
         if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
             return runner
@@ -57,6 +50,26 @@ class AscendGRWorker(NPUWorker):
         from .v2.runner import bind_beam_runner
 
         return bind_beam_runner(runner, gr)
+
+    def load_model(self) -> None:
+        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
+        if beam is None or beam.gr.beam_max_width is None:
+            super().load_model()
+            return
+
+        if self._gr_startup_failed:
+            # Native attention registrations still belong to this worker's config.
+            raise RuntimeError(_STARTUP_FAILURE_MESSAGE)
+
+        if beam.kv_budget_source == "startup_plan":
+            self.cache_config.kv_cache_memory_bytes = None
+        self._gr_budget_result = None
+        self._gr_startup_failed = True
+        if self._gr_budget_snapshot is not None:
+            self.vllm_config.additional_config.pop(ASCEND_KV_PLAN_KEY, None)
+            self._gr_budget_snapshot = None
+        super().load_model()
+        self._gr_startup_failed = False
 
     def get_gr_beam_graph_runtime_stats(self):
         beam = getattr(self.model_runner, "_gr_ascend_beam", None)
@@ -80,28 +93,67 @@ class AscendGRWorker(NPUWorker):
             runner.model_memory_usage = model_bytes
 
     def determine_available_memory(self) -> int:
-        # Vendor measures activation growth from a snapshot after GR setup.
-        # Include GR memory before vendor converts physical bytes to KV budget.
-        with self._include_gr_memory_in_native_budget() as reserved:
-            available = super().determine_available_memory()
         beam = getattr(self.model_runner, "_gr_ascend_beam", None)
-        if beam is None or self.cache_config.kv_cache_memory_bytes is not None:
-            return available
-        graph_bytes = beam.profile_graph_memory()
-        if graph_bytes:
-            available -= graph_bytes
-            self.available_kv_cache_memory_bytes = available
-            logger.info(
-                "Ascend GR ACL Graph profile reserved %d bytes; "
-                "adjusted KV cache budget to %d bytes",
-                graph_bytes,
-                available,
+        if beam is None or beam.gr.beam_max_width is None:
+            return super().determine_available_memory()
+        if self._gr_budget_result is not None:
+            return self._gr_budget_result
+        if self._gr_startup_failed:
+            raise RuntimeError(_STARTUP_FAILURE_MESSAGE)
+        if beam.beam_workspace is None or beam.beam_execution is None:
+            raise RuntimeError(
+                "Ascend GR Beam must be initialized before determining its KV budget"
             )
-        reserved += graph_bytes
-        if reserved and available <= 0:
-            raise RuntimeError("Insufficient NPU memory for KV cache and GR Beam resources")
-        if reserved:
-            logger.info("Ascend GR reserved %d bytes before KV cache allocation", reserved)
+        if beam.kv_cache is not None:
+            raise RuntimeError("Ascend GR KV budget must be determined before binding KV cache")
+
+        original = self.cache_config.kv_cache_memory_bytes
+        graph = beam.graph_manager
+        prior_probes = graph.profile_capture_count if graph is not None else 0
+        try:
+            # Native profiling starts after GR setup and uses model memory to
+            # account for allocations that are already live.
+            with self._include_gr_memory_in_native_budget() as reserved:
+                if original is None and envs.VLLM_ENABLE_STARTUP_PLAN:
+                    self._gr_budget_snapshot = {
+                        **beam.startup_plan_factors(reserved),
+                        "requested_memory_bytes": int(self.requested_memory),
+                    }
+                    self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = (
+                        self._gr_budget_snapshot
+                    )
+                available = super().determine_available_memory()
+
+            applied = self.cache_config.kv_cache_memory_bytes
+            source = "automatic"
+            if original is not None and original > 0:
+                source = "explicit"
+            elif original is None and applied is not None and applied > 0:
+                source = "startup_plan"
+            beam.kv_budget_source = source
+            graph_bytes = beam.profile_graph_memory() if source == "automatic" else 0
+            available -= graph_bytes
+            if (reserved or graph_bytes) and available <= 0:
+                raise RuntimeError("Insufficient NPU memory for KV cache and GR Beam resources")
+            if graph_bytes:
+                self.available_kv_cache_memory_bytes = available
+        except BaseException:
+            # Native startup-plan application may have updated the shared
+            # CacheConfig before profiling raised.
+            self.cache_config.kv_cache_memory_bytes = original
+            self._gr_startup_failed = True
+            raise
+
+        self._gr_budget_result = available
+        probes = graph.profile_capture_count - prior_probes if graph is not None else 0
+        logger.info(
+            "GR KV budget source=%s graph_probe=%d reserved_bytes=%d graph_bytes=%d available_bytes=%d",
+            source,
+            probes,
+            reserved,
+            graph_bytes,
+            available,
+        )
         return available
 
     def compile_or_warm_up_model(self):

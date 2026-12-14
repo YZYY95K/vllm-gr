@@ -223,8 +223,9 @@ Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
 one. The logical Beam batch size is 1 through 8, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
-keys its automatic KV budget by the effective Beam batch limit and the GR
-memory budget version. Changing that limit triggers new profiling.
+adds the resolved device memory target, Beam workspace capacity, reserved
+memory, and graph capture plan to the native startup-plan fingerprint.
+See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
 ### xLLM fixed-width Beam decision
 

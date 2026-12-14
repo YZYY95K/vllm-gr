@@ -5,9 +5,7 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
-import math
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any, NamedTuple
@@ -107,7 +105,7 @@ def environment(monkeypatch: Any) -> Any:
     optional.x_attention_out_available = Mock(return_value=True)
     monkeypatch.setitem(sys.modules, optional.__name__, optional)
     module = load_file(ROOT / "vllm_gr/ops/npu/beam_ops.py", "_out_contract_ops", monkeypatch)
-    inputs = tuple((Tensor() for _ in range(7))) + (Tensor((1,), dtype="int32"),)
+    inputs = tuple(Tensor() for _ in range(7)) + (Tensor((1,), dtype="int32"),)
     return SimpleNamespace(ops=module, native=native, optional=optional, inputs=inputs)
 
 
@@ -184,136 +182,84 @@ def test_output_cannot_alias_any_input_allocation(environment: Any, input_index:
     env.optional.get_x_attention_out.assert_not_called()
 
 
-def helper_namespace(monkeypatch: Any) -> Any:
-    path = ROOT / "vllm_gr/v1/attention/backends/beam_attn_npu_xllm.py"
-    names = {"_direct_attention_output", "_xllm_incremental_decode"}
-    nodes = [
-        n
-        for n in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.FunctionDef) and n.name in names
-    ]  # type: list[ast.stmt]
-    assert {n.name if isinstance(n, ast.FunctionDef) else "unexpected" for n in nodes} == names
-    namespace = {
-        "math": math,
-        "torch": SimpleNamespace(Tensor=Tensor, float16="fp16", bfloat16="bf16"),
-        # Keep output contracts on the shared-gather path; direct shared-KV
-        # routing is covered by test_npu_beam_row_views.py.
-        "_can_use_direct_shared_kv": lambda *args: False,
-        "_gather_shared_blocks": lambda key, value, table, cols: (key, value, table),
-        "_npu_stream_capturing": lambda: False,
-        "select_beam_rows": lambda query, metadata: query,
-        "BeamAttentionMetadata": SimpleNamespace,
-    }
-    binding = ModuleType("vllm_gr.ops.npu._xattention_out")  # type: Any
-    binding.x_attention_out_available = Mock(return_value=True)
-    monkeypatch.setitem(sys.modules, binding.__name__, binding)
-    namespace["binding"] = binding
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
-    return namespace
+@pytest.mark.parametrize("packed", [False, True])
+def test_v2_decode_passes_native_rows_and_aliases_output(packed: bool, monkeypatch: Any) -> None:
+    import torch
 
+    from vllm_gr.v1.attention.backends.ascend import xattention
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_backend_direct_leading_view_or_original_mixed_scatter(
-    mixed: Any, monkeypatch: Any
-) -> None:
-    ns = helper_namespace(monkeypatch)
-    query, output = (Tensor(), Tensor())
-    operation = Mock(side_effect=lambda *args, **kw: kw["out"] or Tensor(value=5))
-    ns["beam_ops"] = SimpleNamespace(x_attention=operation)
-    metadata = SimpleNamespace(
-        std_indices=[2] if mixed else None,
-        num_prefix_indices=2,
-        prefix_indices="indices",
-        prefix_seqlens_kv_device=Tensor((1,)),
-        prefix_block_table=Tensor((1, 1)),
+    rows, width, dim = 4, 2, 8
+    query, key, value = torch.randn(rows, 4, dim).split((2, 1, 1), dim=1)
+    if not packed:
+        query, key, value = (x.contiguous() for x in (query, key, value))
+    kv = torch.randn(2, 3, 16, 1, dim)
+    banks = torch.randn(2, 2, width, 1, 3, dim)
+    meta = SimpleNamespace(
+        block_table=torch.tensor([[2], [1]], dtype=torch.int32),
+        prefix_lens=torch.tensor([4, 9], dtype=torch.int32),
+        decode_step=1,
+        step_tensor=torch.tensor([2], dtype=torch.int32),
+        beam_slots=torch.arange(2, dtype=torch.int32),
     )
+    destination = torch.full((rows + 1, 2, dim), -1.0)
+    out = destination[:rows]
+    cache = Mock()
+    op = Mock(side_effect=lambda *args, out: out.copy_(args[0] + 1))
+    monkeypatch.setattr(xattention.beam_ops, "cache_unshared_kv", cache)
+    monkeypatch.setattr(xattention.beam_ops, "x_attention", op)
+    assert xattention.decode(query, key, value, kv, *banks, meta, 0.5, out) is out
+    cache.assert_called_once()
+    op.assert_called_once()
+    args = op.call_args.args
+    for actual, expected in zip(
+        (args[0], *cache.call_args.args[2:4]), (query, key, value), strict=True
+    ):
+        assert actual.is_contiguous()
+        assert (actual.data_ptr() == expected.data_ptr()) is (not packed)
+        torch.testing.assert_close(actual, expected)
+    for actual, expected in zip(
+        args[1:8], (*kv, *banks, meta.block_table, meta.prefix_lens, meta.step_tensor), strict=True
+    ):
+        assert actual.data_ptr() == expected.data_ptr()
+    assert cache.call_args.args[-2] is meta.beam_slots
+    assert cache.call_args.args[-1] is meta.step_tensor
+    assert op.call_args.kwargs["out"] is out
+    torch.testing.assert_close(out, query + 1)
+    assert (destination[rows:] == -1).all()
 
-    class PoolRows:
-        def __getitem__(self: Any, index: Any) -> Any:
-            return Tensor((2, 2, 3, 8))
 
-    pool = SimpleNamespace(unshared_key=PoolRows(), unshared_value=PoolRows())
-    session = SimpleNamespace(
-        decode_step=0,
-        slot=0,
-        beam_width=2,
-        context=SimpleNamespace(decode_step_1based_buf=Tensor((1,))),
+@pytest.mark.parametrize("invalid", ["step", "value", "prefix", "table", "query", "suffix"])
+def test_v2_invalid_geometry_precedes_cache_mutation(invalid: str, monkeypatch: Any) -> None:
+    import torch
+
+    from vllm_gr.v1.attention.backends.ascend import xattention
+
+    q = torch.empty(4, 1, 8)
+    bank = torch.empty(2, 2, 1, 2, 8)
+    meta = SimpleNamespace(
+        block_table=torch.empty(1 if invalid == "table" else 2, 1),
+        prefix_lens=torch.empty(1 if invalid == "prefix" else 2),
+        decode_step=2 if invalid == "step" else 0,
+        step_tensor=None,
+        beam_slots=None,
     )
-    ns["_xllm_incremental_decode"](
-        output,
-        query,
-        Tensor((1, 4, 2, 8)),
-        Tensor((1, 4, 2, 8)),
-        metadata,
-        session,
-        pool,
-        8 ** (-0.5),
-    )
-    target = operation.call_args.kwargs["out"]
-    if mixed:
-        assert target is None and len(output.writes) == 1
-        assert output.writes[0][0] == "indices"
-    else:
-        assert target.storage_id == output.storage_id and target.shape == query.shape
-        assert output.writes == []
-
-
-@pytest.mark.parametrize("change", ["contiguous", "shape", "dtype", "device", "unsupported_dtype"])
-def test_backend_unsupported_output_declines_direct_view(change: Any, monkeypatch: Any) -> None:
-    ns = helper_namespace(monkeypatch)
-    output, query = (Tensor(), Tensor())
-    if change == "shape":
-        query.shape = (3, 4, 8)
-    elif change == "unsupported_dtype":
-        query.dtype = output.dtype = "fp32"
-    else:
-        setattr(
-            output, change, {"contiguous": False, "dtype": "fp32", "device": Device("cpu")}[change]
+    cache, attention = Mock(), Mock()
+    monkeypatch.setattr(xattention.beam_ops, "cache_unshared_kv", cache)
+    monkeypatch.setattr(xattention.beam_ops, "x_attention", attention)
+    with pytest.raises(ValueError, match="capacity|geometry"):
+        xattention.decode(
+            q[:1] if invalid == "query" else q,
+            q,
+            q[:1] if invalid == "value" else q,
+            (q, q),
+            bank,
+            bank[:1] if invalid == "suffix" else bank,
+            meta,
+            0.5,
+            q.clone(),
         )
-    metadata = SimpleNamespace(std_indices=None, num_prefix_indices=2)
-    assert ns["_direct_attention_output"](output, query, metadata) is None
-
-
-def test_missing_addon_declines_before_inspecting_or_slicing_output(monkeypatch: Any) -> None:
-    ns = helper_namespace(monkeypatch)
-    ns["binding"].x_attention_out_available.return_value = False
-    metadata = SimpleNamespace(std_indices=None)
-    # Neither object has tensor attributes: touching an output view, dtype,
-    # format or storage would fail instead of preserving the original route.
-    assert ns["_direct_attention_output"](object(), object(), metadata) is None
-    ns["binding"].x_attention_out_available.assert_called_once_with()
-
-
-def test_missing_addon_backend_keeps_original_leading_output_copy(monkeypatch: Any) -> None:
-    ns = helper_namespace(monkeypatch)
-    ns["binding"].x_attention_out_available.return_value = False
-    query, output = Tensor(), Tensor()
-    allocated = Tensor(value=19)
-    operation = Mock(return_value=allocated)
-    ns["beam_ops"] = SimpleNamespace(x_attention=operation)
-    metadata = SimpleNamespace(
-        std_indices=None,
-        num_prefix_indices=2,
-        prefix_seqlens_kv_device=Tensor((1,)),
-        prefix_block_table=None,
-    )
-
-    class PoolRows:
-        def __getitem__(self: Any, index: Any) -> Any:
-            return Tensor((2, 2, 3, 8))
-
-    pool = SimpleNamespace(unshared_key=PoolRows(), unshared_value=PoolRows())
-    session = SimpleNamespace(
-        decode_step=0,
-        slot=0,
-        beam_width=2,
-        context=SimpleNamespace(decode_step_1based_buf=Tensor((1,))),
-    )
-    key, value = Tensor((1, 4, 2, 8)), Tensor((1, 4, 2, 8))
-    key.contiguous = value.contiguous = Mock()
-    ns["_xllm_incremental_decode"](output, query, key, value, metadata, session, pool, 8 ** (-0.5))
-    assert operation.call_args.kwargs["out"] is None
-    assert output.writes == [(slice(None, 2), allocated)]
+    cache.assert_not_called()
+    attention.assert_not_called()
 
 
 @pytest.mark.parametrize("required", [False, True])

@@ -4,14 +4,12 @@
 """CPU-only checks for the opt-in E2E diagnostic observer."""
 
 import json
-from enum import Enum
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import torch
 
-from tests.e2e.npu_beam_diagnostics import NPUForwardTrace
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
 from tests.helpers.onerec_npu import (
     assert_exact_prefill,
     comparison_prompts,
@@ -81,88 +79,76 @@ def test_forward_probe_observes_real_arguments_and_restores(
     fails: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Mode(Enum):
-        NONE = 0
-        PIECEWISE = 1
-        FULL = 2
-        VLLM_COMPILE = 3
-        FULL_AND_PIECEWISE = 4
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
-    calls = []
-    sentinel = object()
-    input_ids = torch.tensor([10, 11, 12, 13, 0, 0])
-    positions = torch.tensor([0, 1, 0, 1, 0, 0])
-    query_offsets = [0, 4] if batch_size == 1 else [0, 2, 4]
-    query_start = torch.tensor(query_offsets)
-    context = SimpleNamespace(
-        cudagraph_runtime_mode=Mode[mode],
-        skip_compiled=False,
-        batch_descriptor=SimpleNamespace(num_tokens=6, uniform=False),
-        attn_metadata={"layer.0": SimpleNamespace(query_start_loc=query_start)},
+    ids = tuple(f"r{i}" for i in range(batch_size))
+    view = SimpleNamespace(
+        stage_index=0,
+        kind="prefill",
+        input_width=1,
+        output_width=2,
+        candidate_top_k=2,
+        request_ids=ids,
+    )
+    monkeypatch.setattr(BeamBatchExecutionView, "from_stage_metadata", lambda _: view)
+    graph = SimpleNamespace(
+        replays={"TND": 0, "piecewise_decode": 0}, last_prefill_replay=("TND", 8)
     )
 
-    class Runner:
-        _prefill_graph_runner: Any
+    def forward(*args: Any) -> str:
+        if fails:
+            raise RuntimeError("forward failed")
+        if mode != "NONE":
+            graph.replays["TND" if mode == "FULL" else "piecewise_decode"] += 1
+        return "observed"
 
-        def _model_forward(self, num_tokens_padded: int, input_ids: Any, positions: Any) -> Any:
-            calls.append((num_tokens_padded, input_ids, positions))
-            # Simulate an optional GR Prefill interceptor and reused buffers.
-            self._prefill_graph_runner._replays_by_bucket[6] += 1
-            input_ids.fill_(99)
-            query_start.fill_(99)
-            if fails:
-                raise ValueError("original forward error")
-            return sentinel
+    lengths = (2,) * batch_size
+    offsets = tuple(range(0, 2 * batch_size + 1, 2))
+    tokens = tuple(range(10, 10 + 2 * batch_size))
+    positions = (0, 1) * batch_size
+    attention = SimpleNamespace(query_start_loc=offsets, seq_lens=lengths)
+    batch = SimpleNamespace(req_ids=ids)
+    runtime = SimpleNamespace(
+        _forward=forward, graph_manager=graph, prepare_inputs=lambda: ({}, batch)
+    )
 
-    runner: Any = Runner()
-    runner._prefill_graph_runner = SimpleNamespace(_replays_by_bucket={6: 2})
-    runner.vllm_config = SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            mode=Mode.VLLM_COMPILE,
-            cudagraph_mode=Mode.FULL_AND_PIECEWISE,
-            cudagraph_capture_sizes=[6],
-        )
+    def execute(frame: Any) -> Any:
+        runtime.prepare_inputs()
+        return runtime._forward(tokens, positions, (), attention)
+
+    owner = SimpleNamespace(execute=execute)
+    runtime.beam_execution = owner
+    runner = SimpleNamespace(
+        _gr_ascend_beam=runtime, model_config=SimpleNamespace(enforce_eager=False)
     )
-    runner.model_config = SimpleNamespace(enforce_eager=False)
-    runner.model = sentinel
-    runner.input_batch = SimpleNamespace(req_ids=[f"r{row}" for row in range(batch_size)])
-    runner._gr_npu_stage_plan = SimpleNamespace(
-        execution=SimpleNamespace(batch_size=batch_size, stage_index=0, kind="prefill"),
-        model_token_count=4,
+    probe = NPUV2BeamTrace(runner, capture_prefill_inputs=True)
+    metadata = SimpleNamespace(
+        session_init=None,
+        session_id="batch",
+        owner_generation=1,
+        beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
+        output_options=SimpleNamespace(num_return_sequences=2),
     )
-    # Exercise both inherited methods and existing instance overrides.
-    if fails:
-        runner._model_forward = runner._model_forward
-    original_override = vars(runner).get("_model_forward")
-    probe = NPUForwardTrace(runner, lambda: context, batch_size=batch_size)
+    frame = SimpleNamespace(**{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}})
     try:
-        with monkeypatch.context() as guard:
-
-            def forbidden(*args: Any, **kwargs: Any) -> None:
-                raise AssertionError("host transfer inside model forward")
-
-            guard.setattr(torch.Tensor, "cpu", forbidden)
-            guard.setattr(torch.Tensor, "tolist", forbidden)
-            if fails:
-                with pytest.raises(ValueError, match="original forward error"):
-                    runner._model_forward(6, input_ids, positions=positions)
-            else:
-                assert runner._model_forward(6, input_ids, positions=positions) is sentinel
+        if fails:
+            with pytest.raises(RuntimeError, match="forward failed"):
+                owner.execute(frame)
+        else:
+            assert owner.execute(frame) == "observed"
     finally:
         events = probe.finish()
-    assert probe.finish() == []
-    assert vars(runner).get("_model_forward") is original_override
-    assert len(calls) == 1 and calls[0][1] is input_ids and calls[0][2] is positions
-    event = events[0]
-    assert event["input_ids"] == [10, 11, 12, 13, 0, 0]
-    assert event["positions"] == [0, 1, 0, 1, 0, 0]
-    assert event["attention"]["query_start_loc"] == query_offsets
-    assert event["attention"]["slot_mapping"] is None  # Missing is not fabricated.
-    assert "computed_tokens" not in event and "block_table" not in event["attention"]
-    assert event["runtime_mode"] == mode
-    assert event["configured_graph_mode"] == "FULL_AND_PIECEWISE"
-    assert event["actual_tokens"] == 4 and event["padded_tokens"] == 6
-    assert event["gr_prefill_replay_delta"] == {"6": 1}
+    assert owner.execute is execute and runtime._forward is forward
+    (event,) = events
+    assert event["input_request_ids"] == list(ids)
+    if not fails:
+        assert event["input_ids"] == list(tokens)
+        assert event["positions"] == list(positions)
+        assert event["attention"] == {"query_start_loc": list(offsets), "seq_lens": list(lengths)}
+        assert event["runtime_mode"] == mode
+        assert event["padded_tokens"] == (8 if mode == "FULL" else len(tokens))
+        assert event["gr_prefill_replay_delta"] == ({"8": 1} if mode == "FULL" else {})
     json.dumps(events, allow_nan=False)
 
 

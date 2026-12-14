@@ -77,8 +77,10 @@ class AscendGRModelRunner(NPUModelRunner):
             beam.bind_cache(kv_cache_config, self.kv_caches_by_layer, allocation.num_blocks)
 
     def capture_model(self, *, profile_only: bool = False) -> int:
-        captured = super().capture_model(profile_only=profile_only)
         graph = self._gr_ascend_beam.graph_manager
+        if not profile_only and graph is not None:
+            graph.require_startup_kv()
+        captured = super().capture_model(profile_only=profile_only)
         if not profile_only and graph is not None:
             before = torch.npu.mem_get_info(self.device)[0]
             graph.capture_startup()

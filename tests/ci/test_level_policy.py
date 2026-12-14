@@ -133,7 +133,7 @@ def test_npu_case_specification_partitions_full_parameter_matrix() -> None:
 
 
 def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
-    key = "tests/v1/worker/test_model_runner_patch_npu.py::test_npu_single_step_filters_candidates_before_return_limit"
+    key = "tests/v1/worker/test_ascend_v2_terminal_npu.py::test_npu_single_step_filters_candidates_before_return_limit"
     for device, batch, width, case in product(["cpu", "npu"], [1, 4], [1, 2], ["nan", "finite"]):
         expected = "l1" if device == "cpu" else "l2" if batch == width == 1 else "l4"
         assert (
@@ -167,13 +167,8 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
     assert resolve_level(INVENTORY, key, {**common, "device": "cpu"}, {}) == "l1"
     assert resolve_level(INVENTORY, key, {**common, "dtype": "float64"}, {}) == "l4"
     assert resolve_level(INVENTORY, key, {**common, "slice_mode": "future"}, {}) == "l4"
-    key = "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_cascade_execution_batch_matches_individual_requests"
-    assert (
-        resolve_level(
-            INVENTORY, key, {"batch_size": 1, "decode_step": 0, "num_query_heads": 32}, {}
-        )
-        == "l2"
-    )
+    key = "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_incremental_matches_cascade"
+    assert resolve_level(INVENTORY, key, {"width": 2, "step": 0}, {}) == "l2"
     key = (
         "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_supported_specialization_matrix"
     )

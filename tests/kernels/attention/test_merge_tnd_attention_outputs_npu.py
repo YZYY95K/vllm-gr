@@ -16,7 +16,9 @@ except (ImportError, RuntimeError) as exc:
 if not hasattr(torch, "npu") or not torch.npu.is_available():
     pytest.skip("Ascend NPU is not available", allow_module_level=True)
 
-from vllm_gr.v1.attention.backends import beam_attn_npu  # noqa: E402
+from vllm_gr.v1.attention.backends.ascend.merge import (  # noqa: E402
+    merge_tnd_attention_outputs,
+)
 
 pytestmark = pytest.mark.npu_test
 
@@ -33,7 +35,7 @@ def _merge(
     state_b = torch.full(shape, out_b, dtype=torch.bfloat16, device=DEVICE)
     lse_a_t = torch.full((*shape[:2], 1), lse_a, dtype=torch.float32, device=DEVICE)
     lse_b_t = torch.full((*shape[:2], 1), lse_b, dtype=torch.float32, device=DEVICE)
-    output, lse = beam_attn_npu.merge_tnd_attention_outputs(state_a, lse_a_t, state_b, lse_b_t)
+    output, lse = merge_tnd_attention_outputs(state_a, lse_a_t, state_b, lse_b_t)
     torch.npu.synchronize()
     assert output.dtype == torch.bfloat16
     assert lse.dtype == torch.float32

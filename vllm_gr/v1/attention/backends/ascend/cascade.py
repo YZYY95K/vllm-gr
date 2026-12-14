@@ -4,7 +4,7 @@
 
 import torch_npu
 
-from vllm_gr.v1.attention.backends.beam_attn_npu import merge_tnd_attention_outputs
+from .merge import merge_tnd_attention_outputs
 
 DECODE_MODE = "cascade"
 

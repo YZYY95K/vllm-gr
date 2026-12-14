@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from vllm_ascend.platform import NPUPlatform
 
 from ..interface import GRPlatform
+from . import ASCEND_KV_BLOCK_SIZE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -65,7 +66,7 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         if not getattr(cache, "user_specified_block_size", False) and not getattr(
             model, "is_hybrid", False
         ):
-            cache.block_size = 128
+            cache.block_size = ASCEND_KV_BLOCK_SIZE
         from vllm_gr.config import GRAttentionBackend, GRConfig
 
         gr = GRConfig.from_vllm_config(config)

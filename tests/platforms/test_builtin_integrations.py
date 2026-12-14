@@ -261,6 +261,27 @@ def test_cuda_qwen3_beam_precision_defaults(
     assert options["combo_kernels"] is True
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(
+    ("explicit", "hybrid", "expected"),
+    [
+        (False, False, 128),
+        (True, False, 64),
+        (False, True, 64),
+    ],
+)  # type: ignore[misc]
+def test_ascend_default_kv_block_size(explicit: bool, hybrid: bool, expected: int) -> None:
+    config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(block_size=64, user_specified_block_size=explicit),
+        model_config=SimpleNamespace(is_hybrid=hybrid),
+    )
+    with mock.patch("vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer"):
+        npu.check_and_update_gr_config(config)
+    assert config.cache_config.block_size == expected
+
+
 def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.platforms.ascend import config_compat, spawn_patch
 

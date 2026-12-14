@@ -20,6 +20,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 events = []
+decisions = []
 class NativeWorker:
     def __init__(self):
         events.append("native_init")
@@ -28,6 +29,14 @@ class NativeWorker:
             additional_config={},
         )
         self.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+        self.requested_memory = 1024
+        self.hit = None
+        self.memory_error = None
+        self.warmup_error = None
+        self.snapshots = []
+    def load_model(self):
+        self.model_runner._gr_ascend_beam.kv_budget_source = "unknown"
+        self.model_runner._gr_ascend_beam.beam_workspace = object()
     def init_device(self):
         events.append("native_device")
         events.append("native_workspace")
@@ -37,11 +46,19 @@ class NativeWorker:
         return SimpleNamespace(vllm_config=self.vllm_config, model_memory_usage=256)
     def determine_available_memory(self):
         events.append("native_memory")
+        self.snapshots.append(self.vllm_config.additional_config.get(plan_key))
+        if self.hit is not None:
+            self.cache_config.kv_cache_memory_bytes = self.hit
+        if self.memory_error:
+            raise self.memory_error
         if self.cache_config.kv_cache_memory_bytes is not None:
             return self.cache_config.kv_cache_memory_bytes
         return (1024 - self.model_runner.model_memory_usage) // 2
     def compile_or_warm_up_model(self):
         events.append("native_warmup")
+        self.snapshots.append(self.vllm_config.additional_config.get(plan_key))
+        if self.warmup_error:
+            raise self.warmup_error
         return self.model_runner.model_memory_usage
 
 native = ModuleType("vllm_ascend.worker.worker")
@@ -51,7 +68,11 @@ vllm = ModuleType("vllm")
 vllm.envs = SimpleNamespace(VLLM_ENABLE_STARTUP_PLAN=True)
 sys.modules["vllm"] = vllm
 logger = ModuleType("vllm.logger")
-logger.init_logger = lambda _: SimpleNamespace(info=lambda *_: None)
+def init_logger(name):
+    if name != "vllm.vllm_gr.v1.worker.npu.worker":
+        return SimpleNamespace(info=lambda *args: None)
+    return SimpleNamespace(info=lambda *args: decisions.append(args))
+logger.init_logger = init_logger
 sys.modules[logger.__name__] = logger
 hot_update = ModuleType("vllm_gr.v1.worker.hot_update")
 hot_update.reload_trie = None
@@ -60,17 +81,27 @@ readiness = ModuleType("vllm_gr.v1.engine.worker_readiness")
 readiness.worker_backend_readiness = lambda worker: worker.model_runner
 sys.modules[readiness.__name__] = readiness
 fake_runner = ModuleType("vllm_gr.v1.worker.npu.v2.runner")
-def profile_graphs():
-    events.append("graph_profile")
-    return 176
 def bind_runner(runner, config):
     events.append("gr_bind")
-    assert config is beam
-    runner._gr_ascend_beam = SimpleNamespace(
-        reserved_memory_bytes=lambda: 96,
-        profile_graph_memory=profile_graphs,
+    graph = SimpleNamespace(profile_capture_count=0)
+    runtime = SimpleNamespace(
+        gr=config, beam_execution=object(), beam_workspace=None, graph_manager=graph,
+        kv_cache=None, kv_budget_source="unknown", profile_result=176,
+        reserved_memory_bytes=lambda: 96 if config.beam_max_width is not None else 0,
+        startup_plan_factors=lambda reserved: {
+            "beam_batch_limit": runner.vllm_config.scheduler_config.max_num_active_seqs,
+            "reserved_bytes": reserved,
+        },
         warmup_beam_advance=lambda: events.append("gr_beam_warmup"),
     )
+    def profile_graphs():
+        events.append("graph_profile")
+        graph.profile_capture_count += 1
+        if isinstance(runtime.profile_result, Exception):
+            raise runtime.profile_result
+        return runtime.profile_result
+    runtime.profile_graph_memory = profile_graphs
+    runner._gr_ascend_beam = runtime
     return runner
 fake_runner.bind_beam_runner = bind_runner
 sys.modules[fake_runner.__name__] = fake_runner
@@ -88,30 +119,104 @@ with patch("vllm_gr.platforms.ascend.config_compat.install_ascend_config_filter"
     assert worker.get_gr_worker_readiness() is worker.model_runner
     assert type(worker).init_device is NativeWorker.init_device
     assert worker.model_runner.vllm_config is worker.vllm_config
-    assert worker.vllm_config.additional_config[plan_key] == (7, 1)
+    assert plan_key not in worker.vllm_config.additional_config
+    def raises(fn, message):
+        try:
+            fn()
+        except RuntimeError as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"Expected {message}")
+    raises(worker.determine_available_memory, "must be initialized")
+    worker.load_model()
+    assert worker.determine_available_memory() == 160
     assert worker.determine_available_memory() == 160
     assert worker.available_kv_cache_memory_bytes == 160
+    assert worker.model_runner.model_memory_usage == 256
     assert worker.compile_or_warm_up_model() == 352
     assert worker.model_runner.model_memory_usage == 256
-    worker.cache_config.kv_cache_memory_bytes = 1024
-    assert worker.determine_available_memory() == 1024
-    assert worker.compile_or_warm_up_model() == 256
-    assert events == ["filter", "native_init", "install_platform", "native_device", "native_workspace",
-                      "native_runner", "gr_bind", "native_memory", "graph_profile", "native_warmup",
-                      "gr_beam_warmup", "native_memory", "native_warmup", "gr_beam_warmup"], events
-    events.clear()
-    larger = worker_module.AscendGRWorker()
-    larger.vllm_config.scheduler_config.max_num_active_seqs = 8
-    larger.init_device()
-    assert larger.vllm_config.additional_config[plan_key] == (7, 8)
-    events.clear()
-    config.return_value = ordinary
-    standard = worker_module.AscendGRWorker()
-    standard.init_device()
-    assert not hasattr(standard.model_runner, "_gr_ascend_beam")
-    assert plan_key not in standard.vllm_config.additional_config
-    assert events == ["filter", "native_init", "install_platform", "native_device",
-                      "native_workspace", "native_runner"], events
+    snapshot = worker.vllm_config.additional_config[plan_key]
+    assert worker.snapshots == [snapshot, snapshot]
+    assert snapshot == {
+        "beam_batch_limit": 1, "reserved_bytes": 96, "requested_memory_bytes": 1024,
+    }
+    assert events == [
+        "filter", "native_init", "install_platform", "native_device", "native_workspace",
+        "native_runner", "gr_bind", "native_memory", "graph_profile", "native_warmup",
+        "gr_beam_warmup",
+    ], events
+    assert [args[1:3] for args in decisions] == [("automatic", 1)]
+
+    def new_worker():
+        candidate = worker_module.AscendGRWorker()
+        candidate.init_device()
+        if hasattr(candidate.model_runner, "_gr_ascend_beam"):
+            candidate.load_model()
+        return candidate
+
+    explicit = new_worker()
+    explicit.cache_config.kv_cache_memory_bytes = 1024
+    assert explicit.determine_available_memory() == 1024
+    assert explicit.compile_or_warm_up_model() == 256
+    assert plan_key not in explicit.vllm_config.additional_config
+    hit = new_worker()
+    hit.hit = 600
+    assert hit.determine_available_memory() == hit.determine_available_memory() == 600
+    assert len(hit.snapshots) == 1
+    assert hit.compile_or_warm_up_model() == 256
+    assert [args[1:3] for args in decisions] == [
+        ("automatic", 1), ("explicit", 0), ("startup_plan", 0),
+    ]
+    hit.load_model()
+    assert hit.cache_config.kv_cache_memory_bytes is None
+    assert plan_key not in hit.vllm_config.additional_config
+    hit.hit = None
+    assert hit.determine_available_memory() == 160
+
+    with patch.object(vllm.envs, "VLLM_ENABLE_STARTUP_PLAN", False):
+        disabled = new_worker()
+        disabled.model_runner._gr_ascend_beam.profile_result = 0
+        assert disabled.determine_available_memory() == 336
+        assert plan_key not in disabled.vllm_config.additional_config
+        assert decisions[-1][1:3] == ("automatic", 1)
+
+    for stage in ("native memory", "graph probe", "insufficient"):
+        failed = new_worker()
+        count = len(decisions)
+        if stage == "native memory":
+            failed.hit = 600
+            failed.memory_error = RuntimeError(stage)
+            message = stage
+        elif stage == "graph probe":
+            failed.model_runner._gr_ascend_beam.profile_result = RuntimeError(stage)
+            message = stage
+        else:
+            failed.model_runner._gr_ascend_beam.profile_result = 336
+            message = "Insufficient NPU memory"
+        raises(failed.determine_available_memory, message)
+        workspace = failed.model_runner._gr_ascend_beam.beam_workspace
+        raises(failed.load_model, "recreate the worker before retrying")
+        raises(failed.determine_available_memory, "recreate the worker before retrying")
+        assert failed.model_runner._gr_ascend_beam.beam_workspace is workspace
+        assert failed.cache_config.kv_cache_memory_bytes is None
+        assert failed.model_runner.model_memory_usage == 256
+        assert len(decisions) == count
+    assert new_worker().determine_available_memory() == 160
+
+    worker.warmup_error = RuntimeError("native warmup")
+    count = len(decisions)
+    raises(worker.compile_or_warm_up_model, "native warmup")
+    assert worker.model_runner.model_memory_usage == 256
+    assert len(decisions) == count
+
+    for backend in (None, worker_module.GRAttentionBackend.CUSTOM):
+        ordinary.attention_backend = backend
+        config.return_value = ordinary
+        standard = new_worker()
+        assert hasattr(standard.model_runner, "_gr_ascend_beam") is (backend is not None)
+        assert standard.determine_available_memory() == 384
+        assert plan_key not in standard.vllm_config.additional_config
+        assert len(decisions) == count
 """
     result = subprocess.run(
         [sys.executable, "-c", code],

@@ -736,24 +736,6 @@
         }
       ]
     },
-    "tests/kernels/attention/test_merge_tnd_interleaved_pool.py::test_interleaved_pool_base_detects_and_rejects": {
-      "rules": [
-        {
-          "level": "l1",
-          "when": {
-            "eq": "cpu",
-            "ref": "params.device"
-          }
-        },
-        {
-          "level": "l2",
-          "when": {
-            "eq": "npu",
-            "ref": "params.device"
-          }
-        }
-      ]
-    },
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_each_decode_rebuilds_without_cache_or_device_reads": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_legal_eos_is_an_ordinary_candidate_with_delayed_receipts": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_missing_cpu_mirrors_fail_without_device_fallback": "l2",
@@ -761,11 +743,7 @@
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_retirement_waits_for_output_consumer_and_returns_release_proof": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_staging_slot_waits_for_its_own_h2d_before_host_write": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_startup_capture_is_reused_across_prompt_lengths_and_budgets": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_cascade_execution_batch_matches_individual_requests": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_gather_shared_blocks_bounds_fixed_width_table": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_cache_unshared_kv_matches_reference": "l2",
     "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_incremental_matches_cascade": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_mixed_std_beam_batch_falls_back_to_cascade": "l2",
     "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_submax_width_matches_cascade": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_group_cuda_exact_tie_uses_flat_index_then_stable_parent_grouping": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_group_cuda_explicit_candidate_validity": "l2",
@@ -1033,10 +1011,7 @@
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_a_blank_line_inside_the_header_does_not_truncate_it": "l1",
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_a_file_without_a_comment_block_gets_no_notice": "l1",
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_slash_comments_become_hash_comments": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_cpu_and_cuda_keep_gather_without_querying_npu_format": "l1",
     "tests/ops/npu/test_npu_beam_row_views.py::test_cuda_forward_keeps_original_kv_gather": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_interleaved_shared_gather_owns_disjoint_contiguous_key_value_views": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_dense_identity_rows_share_original_storage": "l1",
     "tests/ops/npu/test_npu_beam_row_views.py::test_npu_direct_shared_kv_attention_and_graph_replay_are_exact": {
       "default": "l4",
       "rules": [
@@ -1100,121 +1075,6 @@
         }
       ]
     },
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_direct_shared_kv_preserves_original_table_and_storage": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_packed_qkv_views_still_materialize_gather": {
-      "default": "l4",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "all": [
-                  {
-                    "eq": 1,
-                    "ref": "params.batch_size"
-                  }
-                ]
-              },
-              {
-                "in": [
-                  "float16",
-                  "bfloat16"
-                ],
-                "ref": "params.dtype"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_row_view_cache_attention_and_graph_replay_are_exact": {
-      "default": "l4",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "all": [
-                  {
-                    "eq": 1,
-                    "ref": "params.batch_size"
-                  }
-                ]
-              },
-              {
-                "in": [
-                  "float16",
-                  "bfloat16"
-                ],
-                "ref": "params.dtype"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_shared_gather_attention_and_graph_replay_are_exact": {
-      "default": "l4",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "all": [
-                  {
-                    "eq": 1,
-                    "ref": "params.batch_size"
-                  }
-                ]
-              },
-              {
-                "any": [
-                  {
-                    "all": [
-                      {
-                        "eq": 128,
-                        "ref": "params.beam_width"
-                      },
-                      {
-                        "eq": 16,
-                        "ref": "params.heads"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.kv_heads"
-                      }
-                    ]
-                  },
-                  {
-                    "all": [
-                      {
-                        "eq": 32,
-                        "ref": "params.beam_width"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.heads"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.kv_heads"
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_unproved_or_unsupported_layout_keeps_gather": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_shared_gather_preserves_empty_batch": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_shared_prefix_gather_preserves_key_value_and_block_routing": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_unsupported_shared_kv_keeps_original_gather_dispatch": "l1",
     "tests/ops/npu/test_npu_sid_stage_vocab.py::test_all_three_sid_families_are_required": "l1",
     "tests/ops/npu/test_npu_sid_stage_vocab.py::test_compact_and_full_head_stage_mask_are_equivalent_and_padding_is_excluded": "l1",
     "tests/ops/npu/test_npu_sid_stage_vocab.py::test_invalid_sid_maps_fail_before_device_allocation": "l1",
@@ -2046,20 +1906,16 @@
     "tests/v1/engine/test_inproc_engine_client.py::test_ordinary_requests_to_a_dead_engine_leave_no_frontend_state": "l1",
     "tests/v1/engine/test_inproc_engine_client.py::test_shutdown_releases_the_failure_frames_but_keeps_the_cause": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_candidate_selection_accepts_row_padding_without_host_tensor_reads": "l1",
-    "tests/v1/engine/test_unconstrained_beam_npu.py::test_catalog_free_prefill_uses_full_vocab_without_constraint_state": "l1",
-    "tests/v1/engine/test_unconstrained_beam_npu.py::test_constrained_prefill_keeps_backend_scores_and_prefix_metadata": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_extreme_temperatures_and_logits_match_double_precision_reference": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_float64_temperature_is_rejected_before_silent_fp32_conversion": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_full_vocab_scores_match_scalar_enumeration": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_native_request_candidate_width_is_checked_at_device_admission": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_nonfinite_logits_never_become_candidates_or_poison_finite_rows": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_npu_device_validation_accepts_partial_non_beam_config": "l1",
-    "tests/v1/engine/test_unconstrained_beam_npu.py::test_npu_generation_capacity_is_checked_before_worker_state_is_allocated": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_ordinary_scores_remain_close_to_direct_fp32_normalization": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_scores_are_normalized_before_candidate_truncation": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_selection_preserves_caller_owned_fp32_nonfinite_logits": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_temperature_dtype_matches_native_npu_arithmetic": "l1",
-    "tests/v1/engine/test_unconstrained_beam_npu.py::test_unconstrained_startup_selects_the_existing_npu_graph_adapter": "l1",
     "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_device_admission_preserves_supported_and_existing_paths": "l1",
     "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_engine_config_preserves_supported_and_existing_paths": "l1",
     "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_native_npu_admission_rejects_candidate_width_before_preprocessing": "l1",
@@ -2540,10 +2396,8 @@
     "tests/v1/worker/test_prefill_bsnd_npu.py::ForwardRouting::test_bsnd_miss_preserves_latest_tnd": "l1",
     "tests/v1/worker/test_prefill_bsnd_npu.py::ForwardRouting::test_extra_model_payload_uses_native_forward": "l1",
     "tests/v1/worker/test_prefill_bsnd_npu.py::ForwardRouting::test_replay_error_is_not_swallowed": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_bsnd_metadata_resources_are_instance_owned": "l1",
+    "tests/v1/worker/test_prefill_graph_runner.py::test_base_runner_explicit_buckets_clamp_to_max_model_len": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_bucket_clamp_to_max_num_batched_tokens": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_build_update_lists_from_metadata": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_build_update_lists_pad_absorption": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_get_max_context_len": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_get_prefill_logit_indices": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_is_prefill_graph_enabled": "l1",
@@ -2552,17 +2406,7 @@
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_small_buckets_opt_in": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_standard": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_multi_req_graph_buffers": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_bsnd_config_defaults_off": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_bsnd_config_validates_runner_buckets": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_capture_buffers_int32_slot_mapping": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_dummy_metadata_and_bucket_registry": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_dummy_metadata_per_bucket": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_explicit_buckets_clamp_to_max_model_len": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_npu_gates_allow_prefill_graph": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_max_kvlen_from_model_config": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_prefill_capture_skips_mixed_attention_groups": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_prefill_capture_skips_native_attention": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_shared_workspace_binding": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_opt_in_graded_b4_prefill_graph_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_bucket_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_dispatcher": "l1",

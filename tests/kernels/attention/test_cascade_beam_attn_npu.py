@@ -1,40 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Numerical correctness tests for the Beam-Cascade attention backend on NPU.
-
-The GPU test (``test_cascade_beam_attn_gpu.py``) is the only test that
-checks *correctness* -- backend output against a reference -- but it is
-CUDA-only: it skips unless ``torch.cuda.is_available()`` and its reference is
-built on ``flash_attn_varlen_func``, which is unavailable on NPU. As a result
-the NPU cascade path (``beam_attn_npu.cascade_attention`` ->
-``merge_tnd_attention_outputs``) had no correctness coverage.
-
-This module fills that gap. It runs the real backend
-(``beam_attn_npu.cascade_attention``) on NPU and compares its output
-against a device-agnostic pure-torch reference that reproduces the GPU test's
-beam gather and bottom-right causal convention (both share the decomposition
-in ``cascade_beam_attn_utils.iter_beam_segments``). It is parametrised over
-the scenarios the GPU test covers, minus the exclusions noted below.
-
-Differences from the GPU test, all forced by the hardware:
-
-  * Reference uses plain fp32 softmax instead of flash-attention.
-  * ``fa_version`` and ``soft_cap`` axes are dropped: the NPU path has no
-    FlashAttention version and never forwards ``logits_soft_cap`` to the operator.
-  * ``head_size = 256`` is excluded: unsupported by the CANN TND kernel.
-  * ``(8, 8, 8)`` (no shared prefix) is omitted from ``NPU_CASES``: it
-    produces an empty block table, which the CANN kernel rejects
-    (``EMPTY_BLOCK_TABLE``).
-  * The metadata builder is given ``npu_causal_atten_mask`` explicitly; the
-    GPU test omits it (harmless on CUDA, required on NPU for the causal
-    STD/suffix calls).
-
-A case is a failure only if the backend runs and disagrees with the reference
-(``NUMERIC_MISMATCH``) or errors unexpectedly. Configurations the CANN kernel
-cannot launch are reported as skips, not failures.
-
-Run:  pytest test_cascade_beam_attn_npu.py -v
-"""
+"""Compare V2 paged prefix and packed suffix attention with dense FP32 attention."""
 
 from __future__ import annotations
 
@@ -87,9 +53,8 @@ try:
         BeamAttnInputs,
         iter_beam_segments,
         prepare_inputs,
-        run_cascade_beam_attention,
     )
-    from vllm_gr.v1.attention.backends.ascend.context import AscendBeamAttentionContext
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 except ImportError:
     if pytest is not None:
         pytest.skip(
@@ -207,14 +172,29 @@ def run_reference_attention_torch(inputs: BeamAttnInputs) -> torch.Tensor:
 
 
 def run_cascade_beam_attention_npu(inputs: BeamAttnInputs) -> torch.Tensor:
-    npu_causal_atten_mask = (
-        torch.triu(torch.ones(2048, 2048), diagonal=1).to(torch.int8).to(inputs.query.device)
+    from vllm_gr.v1.attention.backends.ascend.cascade import decode
+    from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
+
+    keys = inputs.suffix_key
+    values = inputs.suffix_value
+    rows = inputs.batch_size * inputs.beam_width
+    metadata = BeamDecodeMetadata(
+        block_table=inputs.block_tables,
+        prefix_lens=inputs.seq_lens - inputs.suffix_kv_len,
+        prefix_lens_cpu=(inputs.shared_tokens_len,) * inputs.batch_size,
+        suffix_caches={},
+        decode_step=inputs.suffix_kv_len - 1,
     )
-    output = run_cascade_beam_attention(
-        inputs,
-        device=inputs.query.device,
-        logits_soft_cap=None,
-        npu_causal_atten_mask=npu_causal_atten_mask,
+    output = decode(
+        inputs.query,
+        keys[:, :, -1].reshape(rows, inputs.num_kv_heads, -1),
+        values[:, :, -1].reshape(rows, inputs.num_kv_heads, -1),
+        (inputs.key_cache, inputs.value_cache),
+        keys.transpose(2, 3).contiguous(),
+        values.transpose(2, 3).contiguous(),
+        metadata,
+        inputs.scale,
+        torch.empty_like(inputs.query),
     )
     torch.npu.synchronize()
     return output
@@ -281,7 +261,7 @@ def run_case(case: CaseSpec) -> dict[str, object]:
         dtype=case.dtype,
         suffix_kv_len=suffix,
         device=DEVICE,
-        context_cls=AscendBeamAttentionContext,
+        context_cls=BeamAttentionContext,
     )
 
     # Reference first (pure torch, cannot fail the kernel).
@@ -359,41 +339,6 @@ if pytest is not None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Native (paged) KV-cache layout parity. The GPU module covers the same
-# contracts (test_native_kv_layout_cascade / test_native_kv_layout_prefill /
-# test_native_kv_layout_incremental_pool and
-# test_incremental_forward_append_reorder_matches_dense); Ascend executes the
-# paged path through beam_attn_npu.reshape_and_cache and cascade_attention.
-# ---------------------------------------------------------------------------
-
-
-def _npu_native_caches(
-    num_blocks: int, dtype: torch.dtype, block_size: int = 128
-) -> list[torch.Tensor]:
-    """Per-layer Ascend paged K/V caches with K and V interleaved per block.
-
-    vLLM 0.30 allocates K and V interleaved inside each block, so the
-    operator-facing ``[2, blocks, tokens, heads, dim]`` views are strided.
-    All three layers share one backing allocation, so the middle layer's
-    views start at a nonzero storage offset; a writer that drops the layer
-    offset cannot pass both the destination and neighbour-layer checks.
-    """
-    shape = (3, num_blocks, 2, block_size, 2, 128)
-    storage = torch.zeros(shape, dtype=dtype, device=DEVICE)
-    caches = [storage[layer].permute(1, 0, 2, 3, 4) for layer in range(3)]
-    for cache in caches:
-        key_view, value_view = cache.unbind(0)
-        assert not key_view.is_contiguous()
-        assert not value_view.is_contiguous()
-    assert caches[1].unbind(0)[0].storage_offset() != 0
-    return caches
-
-
-def _npu_causal_mask() -> torch.Tensor:
-    return torch.triu(torch.ones(2048, 2048), diagonal=1).to(torch.int8).to(DEVICE)
-
-
 # The production Ascend block is 128 tokens. Keep the 16-token variant as an
 # additional case; only its explicit dtype/block-size capability gaps skip.
 LAYOUT_CASES = [(BF16, 128), (FP16, 16)]
@@ -428,97 +373,7 @@ def _skip_kernel_unsupported(test: Any) -> Any:
     return wrapper
 
 
-def _make_impl(ops: Any, scale: float) -> Any:
-    """Build the production attention implementation without engine wiring."""
-    from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
-
-    impl = object.__new__(AscendBeamAttentionImpl)
-    impl._ops = ops
-    impl.kv_sharing_target_layer_name = None
-    impl.kv_cache_dtype = "auto"
-    impl.sliding_window = (-1, -1)
-    impl.scale = scale
-    impl.logits_soft_cap = 0.0
-    impl.sinks = None
-    impl.alibi_slopes = None
-    return impl
-
-
 if pytest is not None:
-
-    @pytest.mark.l2
-    @pytest.mark.parametrize("dtype,block_size", LAYOUT_CASES)  # type: ignore[misc]
-    @torch.inference_mode()
-    @_skip_kernel_unsupported
-    def test_native_kv_layout_cascade_npu(dtype: torch.dtype, block_size: int) -> None:
-        """Native paged writes, layer offsets and padded slots feed cascade attention."""
-        from vllm_gr.v1.attention.backends import beam_attn_npu as ops
-
-        if not (hasattr(torch, "npu") and torch.npu.is_available()):
-            pytest.skip("Ascend NPU is not available")
-
-        torch.manual_seed(0)
-
-        inputs = prepare_inputs(
-            batch_size=2,
-            beam_width=4,
-            num_heads=4,
-            num_kv_heads=2,
-            head_size=128,
-            q_seq_len=1,
-            kv_seq_len=block_size + 1,
-            block_size=block_size,
-            dtype=dtype,
-            suffix_kv_len=3,
-            device=DEVICE,
-            context_cls=AscendBeamAttentionContext,
-        )
-        reference = run_reference_attention_torch(inputs)
-        caches = _npu_native_caches(inputs.key_cache.shape[0] + 1, dtype, block_size)
-        cache = caches[1]
-        key_view, value_view = cache.unbind(0)
-        assert not key_view.is_contiguous()
-        assert not value_view.is_contiguous()
-        assert key_view.storage_offset() != 0
-        assert value_view.storage_offset() != 0
-        assert key_view.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert value_view.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert key_view.stride() == value_view.stride()
-        key = inputs.key_cache.flatten(0, 1)
-        value = inputs.value_cache.flatten(0, 1)
-        # npu_scatter_pa_kv_cache consumes equal-length source and slot lists,
-        # so one padding row pairs with the single -1 slot. Rejection of
-        # trailing rows beyond the slot list is covered by the CUDA test.
-        padding = torch.full_like(key[:1], 100)
-        slots = torch.cat(
-            (
-                torch.arange(key.shape[0], device=DEVICE, dtype=torch.int32),
-                torch.tensor([-1], device=DEVICE, dtype=torch.int32),
-            )
-        )
-        ops.reshape_and_cache(
-            torch.cat((key, padding)),
-            torch.cat((value, padding)),
-            key_view,
-            value_view,
-            slots,
-            "auto",
-            None,
-            None,
-        )
-        torch.npu.synchronize()
-        expected_key = torch.zeros_like(key_view)
-        expected_key[: inputs.key_cache.shape[0]] = inputs.key_cache
-        expected_value = torch.zeros_like(value_view)
-        expected_value[: inputs.value_cache.shape[0]] = inputs.value_cache
-        torch.testing.assert_close(key_view, expected_key, atol=0, rtol=0)
-        torch.testing.assert_close(value_view, expected_value, atol=0, rtol=0)
-        assert not caches[0].count_nonzero()
-        assert not caches[2].count_nonzero()
-        inputs.key_cache, inputs.value_cache = key_view, value_view
-        output = run_cascade_beam_attention_npu(inputs)
-        atol, rtol = TOLERANCES[dtype]
-        torch.testing.assert_close(output.float(), reference.float(), atol=atol, rtol=rtol)
 
     @pytest.mark.l2
     @pytest.mark.parametrize("dtype,block_size", LAYOUT_CASES)  # type: ignore[misc]
@@ -530,10 +385,12 @@ if pytest is not None:
         """The production forward appends suffix KV and repeated-parent reorder holds."""
         from types import SimpleNamespace
 
-        from tests.kernels.attention.cascade_beam_attn_utils import (
-            build_beam_attn_metadata,
+        from vllm_gr.v1.attention.backends.ascend import cascade
+        from vllm_gr.v1.attention.backends.ascend_v2 import (
+            AscendBeamAttentionImpl,
+            BeamDecodeMetadata,
         )
-        from vllm_gr.v1.attention.backends import beam_attn_npu as ops
+        from vllm_gr.v1.worker.npu.v2.beam_state import PackedSuffixKV
 
         if not (hasattr(torch, "npu") and torch.npu.is_available()):
             pytest.skip("Ascend NPU is not available")
@@ -555,18 +412,22 @@ if pytest is not None:
             dtype,
             suffix_kv_len=steps,
             device=DEVICE,
-            context_cls=AscendBeamAttentionContext,
+            context_cls=BeamAttentionContext,
         )
-        session = inputs.session
-        session._state.decode_step = 0
-        session.context.decode_step_buf.zero_()
-        session.context.decode_step_1based_buf.fill_(1)
-        pool = session.pools[0]
-        pool.unshared_key.fill_(float("nan"))
-        pool.unshared_value.fill_(float("nan"))
-        metadata = build_beam_attn_metadata(inputs, DEVICE, _npu_causal_mask())
-        impl = _make_impl(ops, inputs.scale)
-        layer = SimpleNamespace(layer_name="model.layers.0.self_attn")
+        layer = SimpleNamespace(layer_name="layer")
+        pool = PackedSuffixKV(
+            ("layer",), 1, width, kv_heads, steps, dim, device=DEVICE, dtype=dtype
+        )
+        scratch = pool.new_scratch()
+        metadata = BeamDecodeMetadata(
+            inputs.block_tables,
+            inputs.seq_lens - steps,
+            pool.caches,
+            0,
+            prefix_lens_cpu=(prefix_len,),
+        )
+        impl = object.__new__(AscendBeamAttentionImpl)
+        impl._ops, impl.scale = cascade, inputs.scale
         query = torch.randn_like(inputs.query)
         key = torch.randn(width, kv_heads, dim, device=DEVICE, dtype=dtype)
         value = torch.randn_like(key)
@@ -580,16 +441,10 @@ if pytest is not None:
         history_v = value.new_empty(width, 0, kv_heads, dim)
         parents = torch.tensor([1, 1, 3, 0], device=DEVICE, dtype=torch.long)
         for step in range(steps):
-            assert session.decode_step == step
+            metadata.decode_step = step
             query.copy_(torch.randn_like(query))
             key.copy_(torch.randn_like(key))
             value.copy_(torch.randn_like(value))
-            s = step + 1
-            session.context.decode_step_buf.fill_(step)
-            session.context.decode_step_1based_buf.fill_(s)
-            metadata.suffix_cu_seqlens_kv_cpu = list(range(s, (width + 1) * s, s))
-            metadata.suffix_seqlens_kv_cpu = [s] * width
-            metadata.suffix_max_seq_len = s
             history_k = torch.cat((history_k, key[:, None].clone()), dim=1)
             history_v = torch.cat((history_v, value[:, None].clone()), dim=1)
             impl.forward(
@@ -613,254 +468,6 @@ if pytest is not None:
             tolerance = 4e-3 if dtype == torch.bfloat16 else 5e-4
             torch.testing.assert_close(output.float(), expected, atol=tolerance, rtol=tolerance)
             if step + 1 < steps:
-                session.step_complete(parents)
+                pool.reorder_to(pool, parents.view(1, -1), scratch)
                 history_k = history_k[parents].clone()
                 history_v = history_v[parents].clone()
-
-        session.end_session()
-
-    @pytest.mark.l2
-    @pytest.mark.parametrize("dtype,block_size", LAYOUT_CASES)  # type: ignore[misc]
-    @torch.inference_mode()
-    @_skip_kernel_unsupported
-    def test_native_kv_layout_prefill_npu(dtype: torch.dtype, block_size: int) -> None:
-        """Cached-prefix prefill crosses a block boundary through the paged FIA path."""
-        from vllm_gr.v1.attention.backends import beam_attn_npu as ops
-        from vllm_gr.v1.attention.backends.ascend.metadata import (
-            AscendBeamAttentionMetadata,
-        )
-
-        if not (hasattr(torch, "npu") and torch.npu.is_available()):
-            pytest.skip("Ascend NPU is not available")
-
-        torch.manual_seed(0)
-
-        prefix_len = block_size + 2
-        caches = _npu_native_caches(3, dtype, block_size)
-        cache = caches[1]
-        key_view, value_view = cache.unbind(0)
-        key = torch.randn(prefix_len, 2, 128, device=DEVICE, dtype=dtype) * 0.1
-        value = torch.randn_like(key)
-        query = torch.randn(3, 4, 128, device=DEVICE, dtype=dtype) * 0.1
-        # Logical sequence uses physical block 2 followed by block 0.
-        key_view[2, : block_size - 1] = key[: block_size - 1]
-        value_view[2, : block_size - 1] = value[: block_size - 1]
-        slots = torch.tensor(
-            [2 * block_size + block_size - 1, 0, 1], dtype=torch.int32, device=DEVICE
-        )
-        ops.reshape_and_cache(
-            key[block_size - 1 :],
-            value[block_size - 1 :],
-            key_view,
-            value_view,
-            slots,
-            "auto",
-            None,
-            None,
-        )
-        torch.npu.synchronize()
-        expected_key = torch.zeros_like(key_view)
-        expected_key[2, :block_size] = key[:block_size]
-        expected_key[0, :2] = key[block_size:]
-        expected_value = torch.zeros_like(value_view)
-        expected_value[2, :block_size] = value[:block_size]
-        expected_value[0, :2] = value[block_size:]
-        # The full-view comparison also pins unused physical block 1 and the
-        # unwritten tail of block 0 to zero.
-        torch.testing.assert_close(key_view, expected_key, atol=0, rtol=0)
-        torch.testing.assert_close(value_view, expected_value, atol=0, rtol=0)
-        assert not caches[0].count_nonzero()
-        assert not caches[2].count_nonzero()
-
-        metadata = AscendBeamAttentionMetadata(
-            num_actual_tokens=3,
-            max_query_len=3,
-            query_start_loc=torch.tensor([0, 3], dtype=torch.int32, device=DEVICE),
-            max_seq_len=prefix_len,
-            seq_lens=torch.tensor([prefix_len], dtype=torch.int32, device=DEVICE),
-            block_table=torch.tensor([[2, 0]], dtype=torch.int32, device=DEVICE),
-            slot_mapping=slots,
-            causal=True,
-            is_prefill_graph_exec=True,
-            num_reqs=1,
-            num_heads=4,
-            num_kv_heads=2,
-            block_size=block_size,
-            query_start_loc_cpu=[0, 3],
-            seq_lens_cpu=[prefix_len],
-            npu_causal_atten_mask=_npu_causal_mask(),
-        )
-        output = torch.empty_like(query)
-        ops.prefill_attention(
-            output=output,
-            query=query,
-            key_cache=key_view,
-            value_cache=value_view,
-            attn_metadata=metadata,
-            sliding_window_size=None,
-            scale=128**-0.5,
-            logits_soft_cap=0.0,
-        )
-        torch.npu.synchronize()
-        reference = _bottomright_causal_sdpa(
-            query,
-            key.repeat_interleave(2, dim=1),
-            value.repeat_interleave(2, dim=1),
-            128**-0.5,
-        )
-        # The CANN FIA kernel does not accumulate in fp32. bf16 needs a looser
-        # bound than TOLERANCES[BF16] = (2e-3, 1e-5) because ``value`` is not
-        # scaled by 0.1, which makes the output magnitude about 10x larger.
-        atol, rtol = (1e-2, 1e-3) if dtype == BF16 else TOLERANCES[dtype]
-        torch.testing.assert_close(output.float(), reference.float(), atol=atol, rtol=rtol)
-
-    @pytest.mark.l2
-    @pytest.mark.parametrize("dtype,block_size", LAYOUT_CASES)  # type: ignore[misc]
-    @torch.inference_mode()
-    @_skip_kernel_unsupported
-    def test_native_kv_layout_incremental_pool_npu(dtype: torch.dtype, block_size: int) -> None:
-        """A strided native prefix combines with the independent, nonzero suffix slot."""
-        from types import SimpleNamespace
-
-        from vllm_gr.v1.attention.backends import beam_attn_npu as ops
-        from vllm_gr.v1.attention.backends.ascend.metadata import (
-            AscendBeamAttentionMetadata,
-        )
-        from vllm_gr.v1.beam.session import BeamSearchSession
-
-        if not (hasattr(torch, "npu") and torch.npu.is_available()):
-            pytest.skip("Ascend NPU is not available")
-
-        torch.manual_seed(0)
-
-        width, steps = 4, 3
-        prefix_len = block_size + 2
-        caches = _npu_native_caches(3, dtype, block_size)
-        cache = caches[1]
-        key_view, value_view = cache.unbind(0)
-        prefix_k = torch.randn(prefix_len, 2, 128, device=DEVICE, dtype=dtype) * 0.1
-        prefix_v = torch.randn_like(prefix_k) * 0.1
-        for physical, start, end in ((2, 0, block_size), (0, block_size, prefix_len)):
-            key_view[physical, : end - start] = prefix_k[start:end]
-            value_view[physical, : end - start] = prefix_v[start:end]
-        prefix_snapshot = cache.clone()
-
-        context = AscendBeamAttentionContext(
-            max_batch=2,
-            max_beams=width,
-            num_kv_heads=2,
-            max_decode_steps=steps,
-            head_dim=128,
-            num_layers=3,
-            device=DEVICE,
-            dtype=dtype,
-        )
-        context.registry.allocate("other", beam_width=0, prefix_len=0)
-        slot = context.registry.allocate("active", beam_width=0, prefix_len=0)
-        assert slot == 1
-        session = BeamSearchSession("active", slot, context)
-        session.begin_session(width, prefix_len)
-
-        # Keep the other request slot and the neighbouring layers nonzero, so
-        # an accidental clear of live KV cannot pass an all-zero check.
-        context.pools[1].unshared_key[0].fill_(0.25)
-        context.pools[1].unshared_value[0].fill_(-0.5)
-        other_key = context.pools[1].unshared_key[0].clone()
-        other_value = context.pools[1].unshared_value[0].clone()
-        layer_snapshots = []
-        for layer_idx in (0, 2):
-            context.pools[layer_idx].unshared_key.fill_(0.125 * (layer_idx + 1))
-            context.pools[layer_idx].unshared_value.fill_(-0.25 * (layer_idx + 1))
-            layer_snapshots.append(
-                (
-                    context.pools[layer_idx].unshared_key.clone(),
-                    context.pools[layer_idx].unshared_value.clone(),
-                )
-            )
-
-        suffix_k = torch.randn(width, steps, 2, 128, device=DEVICE, dtype=dtype) * 0.1
-        suffix_v = torch.randn_like(suffix_k) * 0.1
-        query = torch.randn(width, 4, 128, device=DEVICE, dtype=dtype) * 0.1
-        block_table = torch.tensor([[2, 0]], dtype=torch.int32, device=DEVICE)
-        metadata = AscendBeamAttentionMetadata(
-            num_actual_tokens=width,
-            max_query_len=width,
-            query_start_loc=torch.tensor([0, width], dtype=torch.int32, device=DEVICE),
-            max_seq_len=prefix_len + steps,
-            seq_lens=torch.tensor([prefix_len], dtype=torch.int32, device=DEVICE),
-            block_table=block_table,
-            slot_mapping=torch.full((width,), -1, dtype=torch.int32, device=DEVICE),
-            causal=True,
-            is_beam_decode=True,
-            beam_session=session,
-            num_heads=4,
-            num_kv_heads=2,
-            prefix_indices=torch.arange(width, device=DEVICE),
-            num_prefix_indices=width,
-            prefix_cu_seqlens_q_cpu=[width],
-            prefix_seqlens_kv_cpu=[prefix_len],
-            prefix_max_q_len=width,
-            prefix_max_seq_len=prefix_len,
-            prefix_block_table=block_table,
-            suffix_cu_seqlens_q_cpu=list(range(1, width + 1)),
-            suffix_max_q_len=1,
-            block_size=block_size,
-            npu_causal_atten_mask=_npu_causal_mask(),
-        )
-        output = torch.empty_like(query)
-        impl = _make_impl(ops, 128**-0.5)
-        layer = SimpleNamespace(layer_name="model.layers.1.self_attn")
-        for step in range(steps):
-            s = step + 1
-            session._state.decode_step = step
-            context.decode_step_buf.fill_(step)
-            context.decode_step_1based_buf.fill_(s)
-            metadata.suffix_cu_seqlens_kv_cpu = list(range(s, (width + 1) * s, s))
-            metadata.suffix_seqlens_kv_cpu = [s] * width
-            metadata.suffix_max_seq_len = s
-            impl.forward(
-                layer=layer,
-                query=query,
-                key=suffix_k[:, step],
-                value=suffix_v[:, step],
-                kv_cache=(key_view, value_view),
-                attn_metadata=metadata,
-                output=output,
-            )
-            torch.npu.synchronize()
-            # Independent dense FP32 attention over prefix plus each beam's suffix.
-            dense_k = torch.cat((prefix_k.expand(width, -1, -1, -1), suffix_k[:, : step + 1]), 1)
-            dense_v = torch.cat((prefix_v.expand(width, -1, -1, -1), suffix_v[:, : step + 1]), 1)
-            dense_k = dense_k.float().repeat_interleave(2, dim=2)
-            dense_v = dense_v.float().repeat_interleave(2, dim=2)
-            scores = torch.einsum("whd,wlhd->whl", query.float(), dense_k) * (128**-0.5)
-            reference = torch.einsum("whl,wlhd->whd", scores.softmax(-1), dense_v)
-            atol, rtol = TOLERANCES[dtype]
-            torch.testing.assert_close(output.float(), reference.float(), atol=atol, rtol=rtol)
-            torch.testing.assert_close(
-                context.pools[1].unshared_key[slot, :, :, step],
-                suffix_k[:, step],
-                atol=0,
-                rtol=0,
-            )
-            torch.testing.assert_close(
-                context.pools[1].unshared_value[slot, :, :, step],
-                suffix_v[:, step],
-                atol=0,
-                rtol=0,
-            )
-            torch.testing.assert_close(cache, prefix_snapshot, atol=0, rtol=0)
-            torch.testing.assert_close(context.pools[1].unshared_key[0], other_key, atol=0, rtol=0)
-            torch.testing.assert_close(
-                context.pools[1].unshared_value[0], other_value, atol=0, rtol=0
-            )
-            for layer_idx, (layer_key, layer_value) in zip((0, 2), layer_snapshots, strict=True):
-                torch.testing.assert_close(
-                    context.pools[layer_idx].unshared_key, layer_key, atol=0, rtol=0
-                )
-                torch.testing.assert_close(
-                    context.pools[layer_idx].unshared_value, layer_value, atol=0, rtol=0
-                )
-        assert not caches[0].count_nonzero()
-        assert not caches[2].count_nonzero()
-        session.end_session()

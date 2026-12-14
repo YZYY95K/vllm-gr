@@ -421,6 +421,14 @@ def _run_npu_ready_parity(work_dir: Path, *, online: bool) -> None:
                 "prompt": prompt,
                 "tokens": [sequence.tokens[len(prompt) :] for sequence in output.sequences],
                 "scores": [sequence.cum_logprob for sequence in output.sequences],
+                "w3": {
+                    "prefill_shapes": after["prefill_shapes"],
+                    "captured_shapes": after["captured_shapes"],
+                    "tnd_delta": after["replays"]["TND"] - before["replays"]["TND"],
+                    "full_delta": after["full_dispatches"] - before["full_dispatches"],
+                    "fallback_delta": after["fallbacks"] - before["fallbacks"],
+                    "digests": config["constraint_table"]["digests"],
+                },
             }
         )
     )

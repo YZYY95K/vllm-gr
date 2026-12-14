@@ -8,6 +8,8 @@ from functools import wraps
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_gr.platforms.ascend import ASCEND_KV_BLOCK_SIZE
+
 
 def install_beam_kv_allocation_policy() -> None:
     """Select the official separate K/V allocation for GR attention layers."""
@@ -40,8 +42,10 @@ def _beam_spec(config) -> FullAttentionSpec:
     if len(config.kv_cache_groups) != 1:
         raise ValueError("Ascend GR Beam requires one full-attention KV cache group")
     spec = config.kv_cache_groups[0].kv_cache_spec
-    if type(spec) is not FullAttentionSpec or spec.block_size != 128:
-        raise ValueError("Ascend GR Beam requires a uniform full-attention 128-token KV layout")
+    if type(spec) is not FullAttentionSpec or spec.block_size != ASCEND_KV_BLOCK_SIZE:
+        raise ValueError(
+            f"Ascend GR Beam requires a uniform full-attention {ASCEND_KV_BLOCK_SIZE}-token KV layout"
+        )
     return spec
 
 

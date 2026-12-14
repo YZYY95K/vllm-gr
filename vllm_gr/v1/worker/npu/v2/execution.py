@@ -58,6 +58,7 @@ class AscendBeamRuntime:
         self.device = native.device
         self.requests = {}
         self.graph_manager = None
+        self.kv_budget_source = "unknown"
         self.kv_cache = None
         self.constraint_backend = None
         self.beam_execution = None
@@ -262,6 +263,15 @@ class AscendBeamRuntime:
             + self.beam_execution.suffix_memory_bytes(self.beam_workspace.max_batch_size)
         )
 
+    def startup_plan_factors(self, reserved_bytes: int) -> dict[str, object]:
+        assert self.beam_workspace is not None
+        graph = self.graph_manager
+        return {
+            "beam_batch_limit": self.beam_workspace.max_batch_size,
+            "reserved_bytes": reserved_bytes,
+            "graph": graph.startup_plan_factors() if graph is not None else None,
+        }
+
     def profile_graph_memory(self) -> int:
         if self.graph_manager is None:
             return 0
@@ -309,6 +319,7 @@ class AscendBeamRuntime:
             cleanup.callback(self.release_cache)
             if self.beam_execution is not None:
                 cleanup.callback(self.beam_execution.close)
+        self.kv_budget_source = "unknown"
         self.requests.clear()
         self.graph_manager = self.constraint_backend = self.beam_execution = None
         self.beam_workspace = self.candidate_workspace = self._causal_mask = None

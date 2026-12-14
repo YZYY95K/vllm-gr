@@ -10,16 +10,10 @@ import torch
 
 from tests.helpers.gr_config import engine_config
 from vllm_gr.v1.worker import prefill_graph_common
-from vllm_gr.v1.worker.prefill_graph_runner import BeamPrefillGraphRunner
 
 
-@pytest.fixture(autouse=True)  # type: ignore
-def _select_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.helpers.ascend_platform import AscendGRPlatform
-
-    monkeypatch.setattr(
-        "vllm_gr.v1.worker.prefill_graph_runner.get_current_gr_platform", AscendGRPlatform
-    )
+class StubPrefillRunner(prefill_graph_common.BasePrefillGraphRunner):  # type: ignore[misc]
+    pass
 
 
 class MockModelRunner:
@@ -30,7 +24,7 @@ class MockModelRunner:
 
 def test_match_bucket_standard() -> None:
     runner = MockModelRunner()
-    graph_runner = BeamPrefillGraphRunner(runner, buckets=[512, 1024, 2048, 4096])
+    graph_runner = StubPrefillRunner(runner, buckets=[512, 1024, 2048, 4096])
 
     # Requests use the smallest captured bucket that can hold them.
     assert graph_runner.match_bucket(400) == 512
@@ -40,7 +34,7 @@ def test_match_bucket_standard() -> None:
 
 
 def test_match_bucket_dense_default_range() -> None:
-    graph_runner = BeamPrefillGraphRunner(MockModelRunner())
+    graph_runner = StubPrefillRunner(MockModelRunner())
 
     # Without the bound override the grid is the plain step range: every total
     # maps to the same bucket it did before the small buckets existed, so a
@@ -55,7 +49,7 @@ def test_match_bucket_dense_default_range() -> None:
 
 
 def test_match_bucket_small_buckets_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
-    graph_runner = BeamPrefillGraphRunner(MockModelRunner(prefill_kv_bound=1024))
+    graph_runner = StubPrefillRunner(MockModelRunner(prefill_kv_bound=1024))
 
     # With the override set, an exact small bucket serves the cache-hit tails:
     # tail 1 (a separate gemv shape) gets bucket 1, tails 2..16 get bucket 16,
@@ -69,7 +63,7 @@ def test_match_bucket_small_buckets_opt_in(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_get_prefill_logit_indices() -> None:
     runner = MockModelRunner()
-    graph_runner = BeamPrefillGraphRunner(runner)
+    graph_runner = StubPrefillRunner(runner)
     indices = graph_runner.get_prefill_logit_indices([200, 300])
     # 200 tokens -> end at index 199; + 300 tokens -> end at index 499
     assert indices == [199, 499]
@@ -216,9 +210,7 @@ def test_npu_gates_allow_prefill_graph(
 
 def test_multi_req_graph_buffers() -> None:
     runner = MockModelRunner()
-    graph_runner = BeamPrefillGraphRunner(runner, buckets=[1024])
-    # NPU replays a bucket only once its capture entry is registered.
-    graph_runner.entries[1024] = object()
+    graph_runner = StubPrefillRunner(runner, buckets=[1024])
     buf = graph_runner.buffers[1024]
 
     # Initially empty
@@ -237,17 +229,11 @@ def test_multi_req_graph_buffers() -> None:
 
 
 def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.cuda_platform import CudaGRPlatform
     from vllm_gr.platforms.interface import GRPlatform
     from vllm_gr.v1.worker import prefill_graph_runner as dispatcher
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
 
     runner = MockModelRunner()
-    monkeypatch.setattr(dispatcher, "get_current_gr_platform", AscendGRPlatform)
-    assert dispatcher.get_active_v1_prefill_graph_runner_cls() is NPUPrefillGraphRunner
-    assert isinstance(BeamPrefillGraphRunner(runner, buckets=[512]), NPUPrefillGraphRunner)
-
     # CUDA no longer provides a Prefill graph runner through the facade.
     monkeypatch.setattr(dispatcher, "get_current_gr_platform", CudaGRPlatform)
     with pytest.raises(NotImplementedError, match="cuda has no GR prefill graph runner"):
@@ -256,215 +242,20 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
     vendor = GRPlatform()
     monkeypatch.setattr(dispatcher, "get_current_gr_platform", lambda: vendor)
     with pytest.raises(NotImplementedError, match="unspecified has no GR prefill graph runner"):
-        BeamPrefillGraphRunner(runner)
+        dispatcher.BeamPrefillGraphRunner(runner)
 
     class VendorRunner:
         def __init__(self, **kwargs: Any) -> None:
             self.model_runner = kwargs["model_runner"]
 
     monkeypatch.setattr(vendor, "get_v1_prefill_graph_runner_cls", lambda: VendorRunner)
-    custom = BeamPrefillGraphRunner(runner)
+    custom = dispatcher.BeamPrefillGraphRunner(runner)
     assert isinstance(custom, VendorRunner)
     assert custom.model_runner is runner
 
 
-class MockNPUAttnBuilder:
-    def __init__(self) -> None:
-        self.num_heads_q = 8
-        self.num_kv_heads = 8
-        self.block_size = 16
-        self.npu_causal_atten_mask = None
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("bucket", "expected_reqs", "expected_lens", "expected_cols"),
-    [
-        # Small buckets: fewer tokens than the dummy width must not produce
-        # zero-length requests, and the block table must still cover seq_len.
-        (1, 1, [1], 1),
-        (4, 4, [1, 1, 1, 1], 1),
-        (16, 8, [2] * 8, 1),
-        (128, 8, [16] * 8, 1),
-        # Uneven split across a block boundary: the longest request needs an
-        # extra block-table column even though base_len fits in one.
-        (129, 8, [17] + [16] * 7, 2),
-    ],
-)
-def test_npu_dummy_metadata_per_bucket(
-    bucket: int, expected_reqs: int, expected_lens: list[int], expected_cols: int
-) -> None:
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    npu_runner = NPUPrefillGraphRunner(MockModelRunner(), buckets=[bucket])
-    builder = MockNPUAttnBuilder()
-    meta = npu_runner._build_dummy_metadata(bucket, builder, npu_runner.buffers[bucket])
-
-    assert meta.num_reqs == expected_reqs
-    assert meta.seq_lens_cpu == expected_lens
-    assert meta.num_actual_tokens == bucket
-    assert meta.query_start_loc_cpu[0] == 0
-    assert meta.query_start_loc_cpu[-1] == bucket
-    # Structural FIA input contract, checked for every bucket in the grid.
-    assert all(length > 0 for length in meta.seq_lens_cpu)
-    assert sum(meta.seq_lens_cpu) == bucket
-    assert meta.block_table.shape[0] == meta.num_reqs
-    assert meta.block_table.shape[1] == expected_cols
-    assert meta.block_table.shape[1] * builder.block_size >= max(meta.seq_lens_cpu)
-
-
-def test_build_update_lists_pad_absorption() -> None:
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import build_update_lists
-
-    # No padding: lists mirror the real per-request token counts.
-    qlen_list, kvlen_list = build_update_lists([32, 32], 64)
-    assert qlen_list == [32, 64]
-    assert kvlen_list == [32, 32]
-
-    # Padding absorbed by the last request (lists must sum to the bucket).
-    qlen_list, kvlen_list = build_update_lists([48, 16], 128)
-    assert qlen_list == [48, 128]
-    assert kvlen_list == [48, 80]
-
-    qlen_list, kvlen_list = build_update_lists([24, 20, 20], 64)
-    assert qlen_list == [24, 44, 64]
-    assert kvlen_list == [24, 20, 20]
-
-    qlen_list, kvlen_list = build_update_lists([64], 128)
-    assert qlen_list == [128]
-    assert kvlen_list == [128]
-
-
-def test_npu_dummy_metadata_and_bucket_registry() -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = MockModelRunner()
-    npu_runner = NPUPrefillGraphRunner(runner, buckets=[128])
-    builder = MockNPUAttnBuilder()
-    buf = npu_runner.buffers[128]
-
-    meta = npu_runner._build_dummy_metadata(128, builder, buf)
-    assert meta.num_reqs == 8
-    assert meta.num_actual_tokens == 128
-    assert meta.is_prefill_graph_exec is True
-    assert meta.query_start_loc_cpu[0] == 0
-    assert meta.query_start_loc_cpu[-1] == 128
-    assert len(meta.query_start_loc_cpu) == 9
-    assert len(meta.seq_lens_cpu) == 8
-    assert sum(meta.seq_lens_cpu) == 128
-    assert meta.block_table.shape == (8, 1)
-    assert meta.num_heads == 8 and meta.num_kv_heads == 8 and meta.block_size == 16
-
-    # No graph captured yet.
-    assert npu_runner.has_captured_graph(128, 3) is False
-
-    # One graph per bucket covers every supported num_reqs.
-    buf.captured_graphs[1] = object()
-    npu_runner.entries[128] = SimpleNamespace()
-    assert npu_runner.has_captured_graph(128, 1) is True
-    assert npu_runner.has_captured_graph(128, 8) is True
-    assert npu_runner.has_captured_graph(128, 9) is False
-    assert npu_runner.has_captured_graph(256, 1) is False
-
-    # Replay without a real NPU capture falls back to None (no torch.npu calls).
-    assert (
-        npu_runner.execute_model_prefill(
-            bucket=128,
-            input_ids=torch.zeros(64, dtype=torch.int32),
-            positions=torch.zeros(64, dtype=torch.int64),
-            slot_mapping=torch.zeros(64, dtype=torch.int64),
-            num_scheduled_tokens=[32, 32],
-        )
-        is None
-    )
-
-
-def test_build_update_lists_from_metadata() -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import (
-        build_update_lists_from_metadata,
-    )
-
-    # Fresh prefill: metadata lists equal the token-count version.
-    meta = SimpleNamespace(
-        query_start_loc_cpu=[0, 30, 64],
-        seq_lens_cpu=[30, 64],
-        num_reqs=2,
-        num_actual_tokens=64,
-    )
-    qlen_list, kvlen_list = build_update_lists_from_metadata(meta, [30, 34], 64)
-    assert qlen_list == [30, 64]
-    assert kvlen_list == [30, 64]
-
-    # Padding absorbed by the last request (lists must sum to the bucket).
-    qlen_list, kvlen_list = build_update_lists_from_metadata(meta, [30, 34], 128)
-    assert qlen_list == [30, 128]
-    assert kvlen_list == [30, 128]
-
-    # Cached / chunked prefill: KV lens include already-computed tokens.
-    meta = SimpleNamespace(
-        query_start_loc_cpu=[0, 30, 64],
-        seq_lens_cpu=[1024, 512],
-        num_reqs=2,
-        num_actual_tokens=64,
-    )
-    qlen_list, kvlen_list = build_update_lists_from_metadata(meta, [30, 34], 64)
-    assert qlen_list == [30, 64]
-    assert kvlen_list == [1024, 512]
-
-    # Missing metadata lists fall back to the token-count version.
-    meta = SimpleNamespace(
-        query_start_loc_cpu=None, seq_lens_cpu=None, num_reqs=2, num_actual_tokens=64
-    )
-    qlen_list, kvlen_list = build_update_lists_from_metadata(meta, [48, 16], 64)
-    assert qlen_list == [48, 64]
-    assert kvlen_list == [48, 16]
-
-
-def test_npu_capture_buffers_int32_slot_mapping() -> None:
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = MockModelRunner()
-    npu_runner = NPUPrefillGraphRunner(runner, buckets=[128])
-    buf = npu_runner.buffers[128]
-    npu_runner._prepare_capture_buffers(buf, 128, runner)
-
-    # NPU's ATB ReshapeAndCache op requires int32 slot mappings with valid
-    # (non-negative) capture-time values; replay copies the real slots in.
-    assert buf.slot_mapping_buf.dtype == torch.int32
-    assert buf.slot_mapping_buf[0].item() == 0
-    assert buf.slot_mapping_buf[-1].item() == 127
-    assert buf.positions_buf.dtype == torch.int64
-    assert buf.positions_buf[-1].item() == 127
-
-
-def test_npu_shared_workspace_binding() -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = MockModelRunner()
-    npu_runner = NPUPrefillGraphRunner(runner, buckets=[128, 512])
-
-    # Before any capture establishes the shared workspace, entries keep None
-    # and size their own workspace during capture.
-    entry = SimpleNamespace(workspace=None)
-    npu_runner._bind_entry_workspace(entry)
-    assert entry.workspace is None
-
-    # After the largest bucket establishes the shared workspace, smaller
-    # buckets reuse it instead of sizing their own.
-    npu_runner.shared_workspace = "ws"
-    npu_runner._bind_entry_workspace(entry)
-    assert entry.workspace == "ws"
-
-
 def test_bucket_clamp_to_max_num_batched_tokens() -> None:
     from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.prefill_graph_runner import BeamPrefillGraphRunner
 
     # Runner exposing the canonical scheduler config field.
     runner = SimpleNamespace(
@@ -472,13 +263,13 @@ def test_bucket_clamp_to_max_num_batched_tokens() -> None:
         vllm_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
     )
-    graph_runner = BeamPrefillGraphRunner(runner)
+    graph_runner = StubPrefillRunner(runner)
     assert max(graph_runner.buckets) <= 512
     assert 512 in graph_runner.buckets
     assert 8192 not in graph_runner.buckets
 
     # Runner without the config field: buckets unchanged (no-op).
-    graph_runner = BeamPrefillGraphRunner(MockModelRunner(), buckets=[256, 1024])
+    graph_runner = StubPrefillRunner(MockModelRunner(), buckets=[256, 1024])
     assert graph_runner.buckets == [256, 1024]
 
 
@@ -534,8 +325,8 @@ def test_prefill_capture_policy_and_explicit_wider_sizes(sizes: Any) -> None:
     assert get_prefill_graph_capture_num_reqs(engine_config(beam_batch_sizes=sizes)) == tuple(sizes)
 
 
-def test_npu_explicit_buckets_clamp_to_max_model_len(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The NPU runner sizes explicit buckets per request, not per batch total."""
+def test_base_runner_explicit_buckets_clamp_to_max_model_len() -> None:
+    """The base runner clamps explicit buckets to the per-request model length."""
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -548,37 +339,12 @@ def test_npu_explicit_buckets_clamp_to_max_model_len(monkeypatch: pytest.MonkeyP
     setattr(runner, "scheduler_config", SimpleNamespace(max_num_batched_tokens=24))
     setattr(runner, "model_config", SimpleNamespace(max_model_len=8))
 
-    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
+    assert StubPrefillRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
     # A configured GR bucket list does not lift the per-request clamp.
     replace(
         config, deployment=DeploymentOptions(prefill_token_buckets=(4, 8, 12, 24))
     ).write_to_vllm_config(runner.vllm_config)
-    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
-
-
-def test_npu_max_kvlen_from_model_config() -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    # Direct model_config attribute.
-    runner: Any = SimpleNamespace(
-        device=torch.device("cpu"),
-        model_config=SimpleNamespace(max_model_len=40960),
-    )
-    assert NPUPrefillGraphRunner._get_max_kvlen(runner) == 40960
-
-    # Fallback through vllm_config.
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        model_config=None,
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192)),
-    )
-    assert NPUPrefillGraphRunner._get_max_kvlen(runner) == 8192
-
-    # Missing config -> 0 (workspace sized from capture lengths).
-    runner = MockModelRunner()
-    assert NPUPrefillGraphRunner._get_max_kvlen(runner) == 0
+    assert StubPrefillRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
 
 
 def test_get_max_context_len() -> None:
@@ -606,87 +372,13 @@ def test_prefill_runner_init_propagates_allocation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Static buffer allocation failures propagate to worker startup."""
-    from vllm_gr.v1.worker.prefill_graph_runner import BeamPrefillGraphRunner
 
     def fail_full(*args: Any, **kwargs: Any) -> torch.Tensor:
         raise RuntimeError("no memory")
 
     monkeypatch.setattr(torch, "full", fail_full)
     with pytest.raises(RuntimeError, match="no memory"):
-        BeamPrefillGraphRunner(MockModelRunner(), buckets=[512])
-
-
-def test_npu_bsnd_config_defaults_off() -> None:
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = NPUPrefillGraphRunner(MockModelRunner(), buckets=[128])
-    assert runner._BSND_CAPTURE_SPECS == ()
-
-
-def test_bsnd_metadata_resources_are_instance_owned() -> None:
-    from vllm_gr.v1.attention.backends.ascend.metadata import (
-        AscendBeamAttentionMetadata as BeamAttentionMetadata,
-    )
-
-    tensor = torch.empty(0)
-    first = BeamAttentionMetadata(0, 0, tensor, 0, tensor, tensor, tensor)
-    second = BeamAttentionMetadata(0, 0, tensor, 0, tensor, tensor, tensor)
-    assert first.prefill_fia_layout == second.prefill_fia_layout == "TND"
-    assert first.bsnd_resources == second.bsnd_resources == {}
-    first.bsnd_resources["workspaces"] = {"probe": object()}
-    assert second.bsnd_resources == {}
-
-
-def test_npu_bsnd_config_validates_runner_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = NPUPrefillGraphRunner(
-        MockModelRunner(npu_bsnd_capture_specs="1024,4;512,4"), buckets=[512, 1024]
-    )
-    assert runner._BSND_CAPTURE_SPECS == ((512, 4), (1024, 4))
-    with pytest.raises(ValueError, match="1024 is not in configured prefill buckets"):
-        NPUPrefillGraphRunner(MockModelRunner(npu_bsnd_capture_specs="1024,4;512,4"), buckets=[512])
-
-
-def test_npu_prefill_capture_skips_native_attention() -> None:
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-        BeamAttentionMetadataBuilder,
-    )
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    class NativeBuilder:
-        pass
-
-    class Group:
-        def __init__(self, builder: object) -> None:
-            self.builder = builder
-
-        def get_metadata_builder(self, _index: int) -> object:
-            return self.builder
-
-    beam_builder = object.__new__(BeamAttentionMetadataBuilder)
-    beam_runner = SimpleNamespace(attn_groups=[[Group(beam_builder)]])
-    native_runner = SimpleNamespace(attn_groups=[[Group(NativeBuilder())]])
-    assert NPUPrefillGraphRunner._supports_beam_prefill_capture(beam_runner) is True
-    assert NPUPrefillGraphRunner._supports_beam_prefill_capture(native_runner) is False
-
-
-def test_npu_prefill_capture_skips_mixed_attention_groups() -> None:
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-        BeamAttentionMetadataBuilder,
-    )
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    class Group:
-        def __init__(self, builder: object) -> None:
-            self.builder = builder
-
-        def get_metadata_builder(self, _index: int) -> object:
-            return self.builder
-
-    beam_builder = object.__new__(BeamAttentionMetadataBuilder)
-    runner = SimpleNamespace(attn_groups=[[Group(beam_builder), Group(object())]])
-    assert NPUPrefillGraphRunner._supports_beam_prefill_capture(runner) is False
+        StubPrefillRunner(MockModelRunner(), buckets=[512])
 
 
 @pytest.mark.l1  # type: ignore[misc]
