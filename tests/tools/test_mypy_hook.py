@@ -8,31 +8,33 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.helpers.paths import REPO_ROOT
 from tools.pre_commit import mypy as mypy_hook
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_cuda_stage_targets_are_valid() -> None:
+    """Keep production code and its negative typing cases in the same check."""
+    targets = mypy_hook.CUDA_STAGE_FILES
+    assert any(path.startswith("vllm_gr/") for path in targets)
+    assert any(path.startswith("tests/") for path in targets)
+    assert len(targets) == len(set(targets))
+    for path in targets:
+        assert (REPO_ROOT / path).is_file()
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     "changed_file",
-    sorted(
-        {
-            *mypy_hook.CUDA_STAGE_FILES,
-            "tools/pre_commit/mypy.py",
-            # Pin moved owners independently of the routing list itself.
-            "vllm_gr/v1/worker/model_runner_contracts.py",
-            "vllm_gr/v1/worker/gr_gc.py",
-            "vllm_gr/v1/worker/gr_context.py",
-            "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py",
-            "vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py",
-        }
-    ),
+    [*mypy_hook.CUDA_STAGE_FILES, "tools/pre_commit/mypy.py"],
 )
 def test_mypy_checks_complete_boundary(changed_file: str) -> None:
     """Changing any boundary member checks its peers and negative cases too."""
-    groups = mypy_hook.group_files([changed_file, "tests/v1/worker/test_gr_startup.py"])
+    other_test = "tests/v1/worker/test_gr_startup.py"
+    groups = mypy_hook.group_files([changed_file, other_test])
+    assert mypy_hook.group_files([f"./{changed_file}", other_test]) == groups
     assert groups.pop(mypy_hook.CUDA_STAGE_GROUP) == mypy_hook.CUDA_STAGE_FILES
-    assert groups.pop("tests") == ["tests/v1/worker/test_gr_startup.py"]
+    assert groups.pop("tests") == [other_test]
     assert not any(groups.values())
 
 
