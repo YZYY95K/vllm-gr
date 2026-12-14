@@ -54,9 +54,11 @@ def test_shared_cuda_loader_does_not_create_npu_sid_state(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("project", [True, False])  # type: ignore[misc]
-def test_sid_maps_load_without_catalog_and_close(project: bool) -> None:
+@pytest.mark.parametrize("hf_vocab_size", [16, 48])  # type: ignore[misc]
+def test_sid_maps_load_without_catalog_and_close(project: bool, hf_vocab_size: int) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.candidates import select_sid_stage_candidates
 
     model = SimpleNamespace(
         lm_head=SimpleNamespace(weight=torch.arange(40, dtype=torch.float32).reshape(40, 1)),
@@ -65,23 +67,35 @@ def test_sid_maps_load_without_catalog_and_close(project: bool) -> None:
     runner = SimpleNamespace(
         get_model=lambda: model,
         vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace(vocab_size=40))
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(vocab_size=hf_vocab_size),
+                get_vocab_size=lambda: 40,
+            )
         ),
         device=torch.device("cpu"),
     )
     tokenizer = SimpleNamespace(
-        get_vocab=lambda: {"<s_a_1>": 5, "<s_a_0>": 2, "<s_b_0>": 8, "<s_c_0>": 21}
+        get_vocab=lambda: {"<s_a_1>": 39, "<s_a_0>": 2, "<s_b_0>": 8, "<s_c_0>": 21}
     )
     execution = AscendBeamExecution(
         runner, GRConfig(), {"sid_stage_vocab": True, "stage_lm_head": project}, tokenizer=tokenizer
     )
     assert execution.constraint_backend is None
-    assert [ids.tolist() for ids in execution.sid_vocab.stage_token_ids] == [[2, 5], [8], [21]]
+    assert [ids.tolist() for ids in execution.sid_vocab.stage_token_ids] == [[2, 39], [8], [21]]
+    hidden = torch.ones(1, 1)
+    full_logits = torch.nn.functional.linear(hidden, model.lm_head.weight)
     projection = execution.projection
     if project:
-        assert projection.compute_logits(torch.ones(1, 1), 0).tolist() == [[2.0, 5.0]]
+        logits = projection.compute_logits(hidden, 0)
+        torch.testing.assert_close(logits, full_logits[:, [2, 39]])
     else:
         assert projection is None
+        logits = full_logits
+    result = select_sid_stage_candidates(
+        logits, torch.ones(1), 2, 0, execution.sid_vocab, compact_logits=project
+    )
+    assert execution.sid_vocab.full_vocab_size == full_logits.shape[1]
+    assert result.token_ids.tolist() == [[39, 2]]
     execution.close()
     execution.close()
     assert execution.sid_vocab is None and execution.projection is None

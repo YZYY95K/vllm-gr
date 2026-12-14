@@ -63,7 +63,7 @@ class AscendBeamExecution:
             if tokenizer is None:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer, runner.vllm_config.model_config.get_vocab_size(), runner.device
             )
         if constraint_backend is not None:
             from vllm_gr.constraints.versioned_table import VersionedConstraintTable
