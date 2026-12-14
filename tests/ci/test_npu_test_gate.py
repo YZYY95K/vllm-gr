@@ -58,7 +58,7 @@ class TestNPUGateRuntime(unittest.TestCase):
                     "}\n"
                     'python3() { echo "runtime:$*" >> "$GATE_TRACE"; '
                     'return "$RUNTIME_STATUS"; }\n'
-                    'pre-commit() { echo cuda-tests >> "$GATE_TRACE"; }\n'
+                    'pre-commit() { echo "cuda:$CUDA_VISIBLE_DEVICES:$*" >> "$GATE_TRACE"; }\n'
                 ),
                 "tests/development/test_resource.sh": (
                     '#!/bin/bash\necho resources >> "$GATE_TRACE"\n'
@@ -150,17 +150,36 @@ class TestNPUGateRuntime(unittest.TestCase):
     def test_cuda_gate_does_not_require_an_ascend_runtime(self) -> None:
         code, error, events = self.run_gate(npu=False, runtime_status=1)
         self.assertEqual(code, 0, error)
-        self.assertEqual(events, ["indices", "resources", "device", "cuda-tests"])
+        self.assertEqual(
+            events,
+            [
+                "indices",
+                "resources",
+                "device",
+                "cuda:0:run --all-files",
+                "cuda:0:run run-tests --hook-stage manual --all-files",
+            ],
+        )
 
     def test_explicit_device_still_runs_the_parser_check(self) -> None:
         code, error, events = self.run_gate(npu=False, extra_args=["--device-id", "3"])
         self.assertEqual(code, 0, error)
         # The parser check runs, auto-detection does not.
-        self.assertEqual(events, ["indices", "cuda-tests"])
+        self.assertEqual(
+            events,
+            [
+                "indices",
+                "cuda:3:run --all-files",
+                "cuda:3:run run-tests --hook-stage manual --all-files",
+            ],
+        )
 
     @pytest.mark.l1  # type: ignore[misc]
     def test_wheel_smoke_runs_after_tests_on_selected_device(self) -> None:
-        for npu, target, gate in ((True, "npu", "pytest:npu"), (False, "cuda", "cuda-tests")):
+        for npu, target, gate in (
+            (True, "npu", "pytest:npu"),
+            (False, "cuda", "cuda:3:run run-tests --hook-stage manual --all-files"),
+        ):
             with self.subTest(target=target):
                 code, error, events = self.run_gate(
                     npu=npu, extra_args=["--device-id", "3", "--wheel"]

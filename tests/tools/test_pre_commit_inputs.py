@@ -82,6 +82,16 @@ def test_shellcheck_hook_uses_selected_or_tracked_scripts(tmp_path: Path) -> Non
     assert "scratch.sh" not in log.read_text()
 
 
+def test_full_suite_is_manual_only() -> None:
+    config = yaml.safe_load((REPO_ROOT / ".pre-commit-config.yaml").read_text())
+    hooks = [
+        hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "run-tests"
+    ]
+    assert len(hooks) == 1
+    assert hooks[0]["stages"] == ["manual"]
+    assert hooks[0]["pass_filenames"] is False
+
+
 def test_signoff_uses_supplied_message_in_both_checkout_types(tmp_path: Path) -> None:
     config = yaml.safe_load((REPO_ROOT / ".pre-commit-config.yaml").read_text())
     signoffs = [

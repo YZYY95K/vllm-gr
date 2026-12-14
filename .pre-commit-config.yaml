@@ -199,5 +199,6 @@ repos:
       name: Run all tests
       entry: bash tools/pre_commit/run_tests.sh
       language: system
+      stages: [manual]
       pass_filenames: false
       verbose: true

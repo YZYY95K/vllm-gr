@@ -9,7 +9,7 @@ selection, see the [validation guide](../docs/contributing/ci/local_runner.md).
 | --- | --- |
 | [tools/run_test.sh](run_test.sh) | Run the local suite on a prepared CUDA or Ascend host. The runner selects a device, sets up the environment, and accepts `--wheel` to add a wheel smoke test. |
 | [tools/run_act.sh](run_act.sh) | Run GitHub Actions locally on a CUDA host with Docker and `act`. |
-| [tools/pre_commit/run_tests.sh](pre_commit/run_tests.sh) | The `run-tests` hook runs the full pytest suite with slow tests. Setting `VLLM_GR_TEST_LEVEL` delegates to the CI level runner. |
+| [tools/pre_commit/run_tests.sh](pre_commit/run_tests.sh) | The [manual test hook](../docs/contributing/pre_commit_setup.md#choose-the-scope) runs the full pytest suite with slow tests. Setting `VLLM_GR_TEST_LEVEL` delegates to the CI level runner. |
 | [tools/ci/run_test_level.sh](ci/run_test_level.sh) | Run the tests for one CI level, filtered by the selected platform. Use `bash tools/ci/run_test_level.sh pr` for L1 and L2. |
 | [tools/ci/run_resource_level.sh](ci/run_resource_level.sh) | Run the device discovery and locking probe on an isolated runner with `VLLM_GR_ISOLATED_RUNNER=true`. |
 

@@ -142,6 +142,9 @@ else
     NODEENV_SSL_NO_VERIFY=1 \
     CUDA_VISIBLE_DEVICES=$idle_gpu \
     pre-commit run --all-files
+
+    CUDA_VISIBLE_DEVICES=$idle_gpu \
+    pre-commit run run-tests --hook-stage manual --all-files
 fi
 
 if [[ "$RUN_WHEEL" == "true" ]]; then

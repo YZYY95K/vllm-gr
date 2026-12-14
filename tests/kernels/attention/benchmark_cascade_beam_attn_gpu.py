@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Standalone latency benchmark for the cascade beam-attention GPU backend.
 
-This is a benchmark, not a correctness test -- it has no pass/fail assertion,
-just timing output -- so it lives outside ``test_*.py`` and is never collected
-by pytest (the project's pre-commit hook runs `pytest --run-slow tests`,
-which would otherwise execute it as an ordinary test on every commit).
+This benchmark reports timing without pass/fail assertions. Its filename
+keeps it outside pytest's default ``test_*.py`` collection.
 
 Run directly, e.g.:
     python -m tests.kernels.attention.benchmark_cascade_beam_attn_gpu

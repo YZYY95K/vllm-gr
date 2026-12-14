@@ -27,7 +27,7 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 
 | Platform | What the runner executes |
 | --- | --- |
-| CUDA | Runs `pre-commit run --all-files` on the selected devices, including the test hook. |
+| CUDA | Runs `pre-commit run --all-files` for static checks, then `pre-commit run run-tests --hook-stage manual --all-files` on the selected devices. |
 | Ascend NPU | Checks the vendor runtime, probes and builds xllm-ops as needed, loads the custom operators, then runs the test hook directly. Run other [pre-commit checks](../pre_commit_setup.md#choose-the-scope) separately when needed. |
 
 ### Ascend test runtime

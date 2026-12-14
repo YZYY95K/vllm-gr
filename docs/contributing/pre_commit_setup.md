@@ -18,19 +18,25 @@ The [hook configuration](../../.pre-commit-config.yaml) installs both the
 
 | Command | Scope |
 | --- | --- |
-| `pre-commit run` | Run applicable hooks on staged files |
-| `pre-commit run --all-files` | Run applicable hooks across the checkout |
+| `pre-commit run` | Run applicable static checks on staged files |
+| `pre-commit run --all-files` | Run static checks across the checkout |
 | `pre-commit run HOOK_ID --files PATH` | Run the named hook for the selected path |
 
 The regex import, CUDA API, ShellCheck, and Excalidraw PNG hooks honor the
 selected file list. To check tracked shell scripts directly, run
 `bash tools/pre_commit/shellcheck.sh` from the repository root.
 
-For targeted checks, specify the hook ID. `pre-commit run --files` can trigger
-`run-tests` when the hook ID is omitted. The test hook receives no filenames
-and runs the full pytest suite by default, including slow tests. See
-[test levels](ci/test_levels.md) and [running tests locally](ci/local_runner.md)
-to select runtime tests.
+The `run-tests` hook is manual. On a [prepared host](ci/local_runner.md),
+choose one of these commands to run the full pytest suite, including slow
+tests, or select a [test level](ci/test_levels.md).
+
+```bash
+pre-commit run run-tests --hook-stage manual --all-files
+VLLM_GR_TEST_LEVEL=l1 pre-commit run run-tests --hook-stage manual --all-files
+```
+
+The hook receives no filenames. Use `--all-files` so it also runs with
+an empty staging area.
 
 If a hook changes a file, review the diff and rerun that hook.
 
