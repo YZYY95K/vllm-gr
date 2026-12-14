@@ -114,6 +114,9 @@ def test_failed_native_load_does_not_record_success() -> None:
             )
             assert response.status_code == 500
             assert "load failed" in response.json()["detail"]
+            trie = await client.post("/reload_trie", json={"version": "t2", "trie_path": "/t2"})
+            assert trie.status_code == 409
+        engine.engine_core.call_utility_async.assert_awaited_once_with("service_status")
         assert not hasattr(app.state, "gr_checkpoint")
 
     asyncio.run(run())
@@ -531,6 +534,7 @@ def test_status_publishes_checkpoint_only_after_successful_reload(fail: bool) ->
 @pytest.mark.parametrize("cancel", [False, True])
 def test_reload_in_progress_rejects_resume_and_concurrent_reload(cancel: bool) -> None:
     async def run() -> None:
+        checking, checked = asyncio.Event(), asyncio.Event()
         entered, finish = asyncio.Event(), asyncio.Event()
 
         async def reload(*args: Any, **kwargs: Any) -> None:
@@ -541,6 +545,10 @@ def test_reload_in_progress_rejects_resume_and_concurrent_reload(cancel: bool) -
         core.paused = True
 
         async def utility(method: str, *args: Any) -> Any:
+            if method == "reload_trie":
+                return reload_trie(core, *args)
+            checking.set()
+            await checked.wait()
             return service_status(core)
 
         app = control_app(
@@ -553,20 +561,31 @@ def test_reload_in_progress_rejects_resume_and_concurrent_reload(cancel: bool) -
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             payload = {"version": "B", "weights_path": "/B"}
+            trie = {"version": "t2", "trie_path": "/t2"}
             pending = asyncio.create_task(client.post("/reload_weights", json=payload))
+            # The checkpoint is still valid while the listener checks for a drained service.
+            await asyncio.wait_for(checking.wait(), 1)
+            assert (await client.post("/reload_trie", json=trie)).status_code == 409
+            checked.set()
             await asyncio.wait_for(entered.wait(), 1)
             assert (await client.post("/resume")).status_code == 409
             assert (await client.post("/reload_weights", json=payload)).status_code == 409
+            assert (await client.post("/reload_trie", json=trie)).status_code == 409
+            assert not core.calls
             if cancel:
                 pending.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await pending
                 assert not app.state.gr_checkpoint_valid
                 assert (await client.post("/resume")).status_code == 409
+                assert (await client.post("/reload_trie", json=trie)).status_code == 409
+                assert not core.calls
             else:
                 finish.set()
                 assert (await pending).status_code == 200
                 assert app.state.gr_checkpoint_valid
+                assert (await client.post("/reload_trie", json=trie)).status_code == 200
+                assert core.calls == [("reload_trie", ("/t2", "t2"))]
 
     asyncio.run(run())
 
