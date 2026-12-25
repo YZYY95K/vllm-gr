@@ -28,9 +28,17 @@ def attention_test_config(**kwargs: Any) -> Any:
     from vllm.config import (
         CompilationConfig,
         CUDAGraphMode,
+        DeviceConfig,
         SchedulerConfig,
         VllmConfig,
     )
+    from vllm.config.vllm import current_platform as config_platform
+    from vllm.platforms import current_platform
+
+    # The CUDA policy fixture changes device inference, but VllmConfig still
+    # validates against the CPU platform it imported before the fixture ran.
+    if config_platform.is_cpu() and current_platform.is_cuda() and "device_config" not in kwargs:
+        kwargs["device_config"] = DeviceConfig(device="cpu")
 
     return VllmConfig(
         scheduler_config=SchedulerConfig.default_factory(
