@@ -81,26 +81,26 @@ async def pause(
     return {"ok": True} if result is None else result
 
 
+def _require_ready_checkpoint(request: Request) -> None:
+    # The lock also covers the status check before the in-place load starts.
+    if request.app.state.gr_checkpoint_reload_lock.locked():
+        raise HTTPException(409, "Checkpoint reload is already in progress")
+    if not request.app.state.gr_checkpoint_valid:
+        raise HTTPException(409, "Checkpoint is not valid; restart the model service to recover")
+
+
 @router.post("/resume")
 async def resume(request: Request, target: Target | None = None) -> Any:
     del target
-    if (
-        not request.app.state.gr_checkpoint_valid
-        or request.app.state.gr_checkpoint_reload_lock.locked()
-    ):
-        raise HTTPException(409, "Checkpoint is not valid; manual service recovery is required")
+    _require_ready_checkpoint(request)
     return await _call(request, "resume")
 
 
 @router.post("/reload_weights")
 async def reload_weights(request: Request, target: CheckpointReload) -> Any:
+    _require_ready_checkpoint(request)
     app = request.app
-    if not app.state.gr_checkpoint_valid:
-        raise HTTPException(409, "Checkpoint is not valid; restart the model service to recover")
-    lock = app.state.gr_checkpoint_reload_lock
-    if lock.locked():
-        raise HTTPException(409, "Checkpoint reload is already in progress")
-    async with lock:
+    async with app.state.gr_checkpoint_reload_lock:
         status = await service_status(request)
         if status.service_state is not ServiceState.PAUSED:
             raise HTTPException(409, "Pause and drain the service before loading weights")
@@ -121,6 +121,7 @@ async def reload_weights(request: Request, target: CheckpointReload) -> Any:
 
 @router.post("/reload_trie")
 async def reload_trie(request: Request, target: TrieReload) -> Any:
+    _require_ready_checkpoint(request)
     return await _call(request, "reload_trie", target.trie_path, target.version)
 
 
