@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-# CANN 9.3.0 / Ascend 910B / Python 3.12, pinned to the verified arm64 image.
+# Pin the linux/arm64 manifest of cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12.
 # This is a CANN development image, not a vLLM-Ascend distribution.
-ARG CANN_BASE_IMAGE=swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:0c0f6ecdadeb4477e4da0fb06426863dc4bbebbadd20b835be904ed54515fb0e
+ARG CANN_BASE_IMAGE=swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:716a9d847d2c3913338d2531814d27a4f8d8493516c290ceaffc2e6b4e542cd1
 ARG NATIVE_VLLM_IMAGE=native-vllm
 ARG PYPI_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
